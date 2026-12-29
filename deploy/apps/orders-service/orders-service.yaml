@@ -6,10 +6,10 @@ metadata:
   name: orders-service
   labels: {app: orders-service}
   annotations:
-    triage/release: "90f88f2" # release: label
-    triage/sha: "90f88f2c6b4f93e6ba7a836152588b99ce75af8c" # release: sha
+    triage/release: "0bf0148" # release: label
+    triage/sha: "0bf0148f025973a2497fde8a74c9f38776b2669a" # release: sha
     triage/chaos: "none" # release: chaos
-    triage/run-url: "https://github.com/Craft-Labs/event-driven-agents-md/actions/runs/52578269682" # release: run-url
+    triage/run-url: "https://github.com/Craft-Labs/event-driven-agents-md/actions/runs/52581135048" # release: run-url
 spec:
   replicas: 3
   progressDeadlineSeconds: 60
@@ -28,11 +28,11 @@ spec:
     spec:
       containers:
         - name: orders-service
-          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:90f88f2c6b4f93e6ba7a836152588b99ce75af8c # release: image
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:0bf0148f025973a2497fde8a74c9f38776b2669a # release: image
           imagePullPolicy: IfNotPresent
           ports: [{containerPort: 8080, name: http}]
           env:
-            - {name: RELEASE, value: "90f88f2"} # release: env-release
+            - {name: RELEASE, value: "0bf0148"} # release: env-release
             - {name: CHAOS, value: "none"} # release: env-chaos
           readinessProbe:
             httpGet: {path: /healthz, port: http}
@@ -72,7 +72,7 @@ spec:
     spec:
       containers:
         - name: loadgen
-          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:90f88f2c6b4f93e6ba7a836152588b99ce75af8c # release: image
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:0bf0148f025973a2497fde8a74c9f38776b2669a # release: image
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "orders_service.loadgen"]
           env:
