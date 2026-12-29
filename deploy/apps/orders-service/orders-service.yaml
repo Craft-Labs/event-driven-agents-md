@@ -6,10 +6,10 @@ metadata:
   name: orders-service
   labels: {app: orders-service}
   annotations:
-    triage/release: "6fb9956+runtime-bug" # release: label
-    triage/sha: "6fb9956442e08196228b2664a5cae30a8ebbafe0" # release: sha
-    triage/chaos: "runtime-bug" # release: chaos
-    triage/run-url: "https://github.com/Craft-Labs/event-driven-agents-md/actions/runs/52535864493" # release: run-url
+    triage/release: "059374e" # release: label
+    triage/sha: "059374e62022814ba1ff9aa3ad52a92cc762cc98" # release: sha
+    triage/chaos: "none" # release: chaos
+    triage/run-url: "https://github.com/Craft-Labs/event-driven-agents-md/actions/runs/52536421644" # release: run-url
 spec:
   replicas: 3
   progressDeadlineSeconds: 60
@@ -28,12 +28,12 @@ spec:
     spec:
       containers:
         - name: orders-service
-          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:6fb9956442e08196228b2664a5cae30a8ebbafe0 # release: image
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:059374e62022814ba1ff9aa3ad52a92cc762cc98 # release: image
           imagePullPolicy: IfNotPresent
           ports: [{containerPort: 8080, name: http}]
           env:
-            - {name: RELEASE, value: "6fb9956+runtime-bug"} # release: env-release
-            - {name: CHAOS, value: "runtime-bug"} # release: env-chaos
+            - {name: RELEASE, value: "059374e"} # release: env-release
+            - {name: CHAOS, value: "none"} # release: env-chaos
           readinessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 3
@@ -72,7 +72,7 @@ spec:
     spec:
       containers:
         - name: loadgen
-          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:6fb9956442e08196228b2664a5cae30a8ebbafe0 # release: image
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:059374e62022814ba1ff9aa3ad52a92cc762cc98 # release: image
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "orders_service.loadgen"]
           env:
