@@ -1,0 +1,27 @@
+# Chaos outside the release: a partner integration starts sending orders in an unsupported currency.
+# Not managed by Argo CD, so it survives rollbacks. Apply it to show "the rollback did not fix it":
+#   kubectl apply -f deploy/chaos/bad-client.yaml    /    kubectl delete -f deploy/chaos/bad-client.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: partner-bad-client, namespace: orders, labels: {app: partner-bad-client}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: partner-bad-client}}
+  template:
+    metadata: {labels: {app: partner-bad-client}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: client
+          image: curlimages/curl:8.11.1
+          command: ["sh", "-c"]
+          args:
+            - |
+              while true; do
+                curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+                  -d '{"id":"partner-1","currency":"JPY","items":[{"price":1200,"qty":1}]}' \
+                  http://orders-service:8080/orders
+                sleep 0.5
+              done
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 50m, memory: 32Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
