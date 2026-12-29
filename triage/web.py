@@ -538,8 +538,14 @@ class Simulator:
                     item = ("\u26A0\uFE0F", "Saga compensated: nothing is left half-done",
                             "Humans are told exactly what is missing.", "warn")
                 case "incident.resolved":
-                    item = ("\U0001F49A", f"{svc} recovered: the suggested rollback is live",
-                            f"{p['how']} The triage agent resolves the incident.", "success")
+                    fixed = "fix forward" in p["how"]
+                    item = ("\U0001F49A", f"{svc} recovered: " + ("the fix is live and the alert resolved" if fixed else "the suggested rollback is live"),
+                            f"{p['how']} The triage agent resolves the incident and keeps watching.", "success")
+                case "incident.reopened":
+                    item = ("\U0001F501", f"{svc} still failing after the recovery: incident reopened", p["reason"], "danger")
+                case "ticket.reopened":
+                    what = "GitHub Issue" if p["ticket_id"].startswith("#") else "Ticket"
+                    item = ("\U0001F64B", f"{what} {p['ticket_id']} reopened for a human", "Label: needs-human.", "warn")
                 case "ticket.closed":
                     what = "GitHub Issue" if p["ticket_id"].startswith("#") else "Ticket"
                     item = ("\U0001F512", f"{what} {p['ticket_id']} closed", p.get("reason", ""), "success")

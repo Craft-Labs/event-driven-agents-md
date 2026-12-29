@@ -220,6 +220,54 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([t.status for t in system.externals.tickets.tickets.values()], ["closed"])
         self.assertIn("resolved", view["incidents"]["pay:d1"])
 
+    def _release(self, deploy_id, version, previous, start, done):
+        p = {"service": "pay", "deploy_id": deploy_id, "version": version, "previous_version": previous}
+        return [Event(f"{deploy_id}-start", "deployment.started", at(start), "argocd", p),
+                Event(f"{deploy_id}-done", "deployment.finished", at(done), "argocd", p)]
+
+    def _alert_resolved(self, clock):
+        return Event(f"am-resolved-{clock}", "alert.resolved", at(clock), "alertmanager",
+                     {"service": "pay", "alert_id": "OrdersHighErrorRate-1", "title": "High error rate"})
+
+    def _errors_from(self, prefix, start, n):
+        return [Event(f"{prefix}-{e.id}", e.type, e.ts, e.source, e.payload) for e in self._errors(start, n)]
+
+    def test_fix_forward_resolves_once_the_alert_clears(self):
+        system = self._run([
+            *self._release("d1", "v2", "v1", "10:00:00", "10:00:30"),
+            *self._errors("10:00:40", 6),
+            *self._release("d3", "v3", "v2", "10:03:00", "10:03:30"),
+        ])
+        self.assertNotIn("resolved", project(system.store.events())["incidents"]["pay:d1"],
+                         "a new release is not a fix until monitoring confirms it")
+        run(self._replay_more(system, [self._alert_resolved("10:04:30")]))
+        view = project(system.store.events())
+        self.assertIn("fix forward", view["incidents"]["pay:d1"]["resolved"])
+        self.assertEqual(view["sagas"]["pay:d1"]["status"], "resolved")
+
+    def test_rollback_that_does_not_stop_the_errors_reopens_for_a_human(self):
+        system = self._run([
+            *self._release("d1", "v2", "v1", "10:00:00", "10:00:30"),
+            *self._errors("10:00:40", 6),
+            *self._release("d2", "v1", "v2", "10:03:00", "10:03:30"),
+            *self._errors_from("rollout", "10:03:31", 4),  # old pods draining: within the grace period
+        ])
+        view = project(system.store.events())
+        self.assertEqual(view["sagas"]["pay:d1"]["status"], "resolved")
+        self.assertEqual(list(view["incidents"]), ["pay:d1"], "never suggest rolling back the recovery")
+        run(self._replay_more(system, self._errors_from("after", "10:04:30", 6)))
+        view = project(system.store.events())
+        self.assertIn("reopened", view["incidents"]["pay:d1"])
+        self.assertEqual(view["sagas"]["pay:d1"]["status"], "escalated")
+        self.assertEqual([t.status for t in system.externals.tickets.tickets.values()], ["needs-human"])
+        self.assertEqual(list(view["incidents"]), ["pay:d1"])
+
+    @staticmethod
+    async def _replay_more(system, events):
+        system.start()
+        await system.replay(events)
+        await system.stop()
+
 
 class _StubLLM(OllamaReasoner):
     def __init__(self, reply: str) -> None:

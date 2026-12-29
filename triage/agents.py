@@ -122,6 +122,7 @@ SPIKE_THRESHOLD = 5  # errors within SPIKE_WINDOW
 CORRELATION_WINDOW = timedelta(minutes=5)  # "spike within 5 minutes of deploy"
 BASELINE_WINDOW = timedelta(minutes=5)
 INVESTIGATION_SESSION = timedelta(minutes=15)  # session window for spikes not tied to a deploy
+RECOVERY_GRACE = timedelta(seconds=30)  # in-flight requests and log shipping lag after a recovery deploy
 _EPSILON = timedelta(microseconds=1)
 
 
@@ -137,7 +138,7 @@ class Deployment:
 
 class TriageAgent(Agent):
     name = "triage-agent"
-    subscriptions = ("deployment.*", "pipeline.*", "log.error", "metric.threshold_breached", "alert.fired")
+    subscriptions = ("deployment.*", "pipeline.*", "log.error", "metric.threshold_breached", "alert.fired", "alert.resolved")
 
     def __init__(self, bus: EventBus, reasoner: Reasoner | None = None) -> None:
         super().__init__(bus)
@@ -152,7 +153,10 @@ class TriageAgent(Agent):
         self._waited_at: dict[str, int] = {}  # incident_key -> errors_since_deploy when we last chose "wait"
         self._gated: set[str] = set()  # incident keys already told "not enough evidence for the LLM yet"
         self.rolled_back: set[str] = set()  # deploy ids the pipeline already reverted on its own
-        self.awaiting_rollback: dict[str, tuple[str, str]] = {}  # service -> (incident_key, version to roll back to)
+        # service -> open incident: {key, bad, target, fix}; fix = a newer release that may have fixed it forward
+        self.open_incidents: dict[str, dict[str, Any]] = {}
+        # service -> last resolved incident, still verified: {key, deploy_id, version, at, reopened}
+        self.recoveries: dict[str, dict[str, Any]] = {}
 
     def apply(self, event: Event) -> None:
         p = event.payload
@@ -164,6 +168,9 @@ class TriageAgent(Agent):
                     self._track_deploy(p, event.ts)
             case "deployment.finished":
                 self._track_deploy(p, event.ts)
+                inc = self.open_incidents.get(p["service"])
+                if inc and p["version"] not in (inc["bad"], inc["target"]):
+                    inc["fix"] = {"version": p["version"], "deploy_id": p["deploy_id"], "at": event.ts}
             case "deployment.failed" if p.get("partial"):
                 # Some instances already run the new version, so errors from now on can be blamed on it.
                 self._track_deploy(p, event.ts)
@@ -179,19 +186,34 @@ class TriageAgent(Agent):
                 if p["context"]["deployment"] is None:
                     self.open_investigations[p["service"]] = event.ts
             case "rollback.suggested":
-                self.awaiting_rollback[p["service"]] = (p["incident_key"], p["to_version"])
+                self.open_incidents[p["service"]] = {"key": p["incident_key"], "bad": p["from_version"],
+                                                     "target": p["to_version"], "fix": None}
             case "incident.resolved":
-                self.awaiting_rollback.pop(p["service"], None)
+                self.open_incidents.pop(p["service"], None)
+                self.recoveries[p["service"]] = {"key": p["incident_key"], "deploy_id": p.get("deploy_id"),
+                                                 "version": p["version"], "at": event.ts, "reopened": False}
+            case "incident.reopened":
+                if p["service"] in self.recoveries:
+                    self.recoveries[p["service"]]["reopened"] = True
 
     async def decide(self, event: Event) -> list[Event]:
         if event.type == "deployment.finished":
             return self._check_recovery(event)
+        if event.type == "alert.resolved":
+            return self._check_fix_forward(event)
         if event.type in ("deployment.failed", "deployment.rolled_back", "pipeline.failed"):
             return self._on_pipeline_event(event)
         if not self._is_spike_signal(event):
             return []
         service = event.payload["service"]
         deploy = self._recent_deploy(service, event.ts)
+        recovery = self.recoveries.get(service)
+        if deploy and recovery and recovery["deploy_id"] == deploy.id:
+            # Never suggest rolling back a recovery: check whether it actually worked instead.
+            return self._verify_recovery(event, recovery)
+        inc = self.open_incidents.get(service)
+        if deploy and inc and deploy.version != inc["bad"]:
+            return []  # a recovery is rolling out: the old pods' errors belong to the open incident
         if deploy:
             key = f"{service}:{deploy.id}"
         else:
@@ -281,13 +303,43 @@ class TriageAgent(Agent):
     def _check_recovery(self, event: Event) -> list[Event]:
         """A deploy of exactly the version we suggested rolling back to resolves the incident."""
         p = event.payload
-        pending = self.awaiting_rollback.get(p["service"])
-        if not pending or p["version"] != pending[1]:
+        inc = self.open_incidents.get(p["service"])
+        if not inc or p["version"] != inc["target"]:
             return []
-        key, version = pending
-        return [derive(event, "incident.resolved", self.name, {
-            "incident_key": key, "saga_id": key, "service": p["service"], "version": version,
-            "how": f"{version} was redeployed (rollback). Deploy: {p.get('run_url') or p['deploy_id']}",
+        return [self._resolved(event, inc["key"], p["service"], inc["target"], p["deploy_id"],
+                               f"{inc['target']} was redeployed (rollback). Deploy: {p.get('run_url') or p['deploy_id']}")]
+
+    def _check_fix_forward(self, event: Event) -> list[Event]:
+        """A newer release is only a fix once monitoring confirms it: the alert must resolve after it went live."""
+        p = event.payload
+        inc = self.open_incidents.get(p["service"])
+        fix = inc and inc["fix"]
+        if not fix or event.ts < fix["at"]:
+            return []
+        return [self._resolved(event, inc["key"], p["service"], fix["version"], fix["deploy_id"],
+                               f"{fix['version']} was deployed (fix forward) and the alert '{p.get('title', p['alert_id'])}' resolved.")]
+
+    def _resolved(self, event: Event, key: str, service: str, version: str, deploy_id: str, how: str) -> Event:
+        return derive(event, "incident.resolved", self.name, {
+            "incident_key": key, "saga_id": key, "service": service, "version": version,
+            "deploy_id": deploy_id, "how": how,
+        }, correlation_id=key)
+
+    def _verify_recovery(self, event: Event, recovery: dict[str, Any]) -> list[Event]:
+        """Errors that keep coming once the recovery is fully live mean the release was not the cause."""
+        if recovery["reopened"]:
+            return []
+        service = event.payload["service"]
+        since = recovery["at"] + RECOVERY_GRACE
+        errors = self.errors.count(service, since, event.ts) if event.ts > since else 0
+        if errors < SPIKE_THRESHOLD:
+            return []  # last symptoms of the bad release while the recovery rolled out
+        key = recovery["key"]
+        return [derive(event, "incident.reopened", self.name, {
+            "incident_key": key, "saga_id": key, "service": service, "version": recovery["version"],
+            "errors": errors,
+            "reason": (f"Errors continue after {recovery['version']} went live ({errors} errors since then): "
+                       "the release was not the cause. A human must investigate (dependencies, data, infrastructure)."),
         }, correlation_id=key)]
 
     def _on_pipeline_event(self, event: Event) -> list[Event]:
@@ -420,7 +472,8 @@ class SagaState:
 
 class IncidentSaga(Agent):
     name = "saga-orchestrator"
-    subscriptions = ("rollback.suggested", "incident.resolved", "ticket.closed", *DONE, *FAILED, *COMPENSATED)
+    subscriptions = ("rollback.suggested", "incident.resolved", "incident.reopened", "ticket.closed", "ticket.reopened",
+                     *DONE, *FAILED, *COMPENSATED)
 
     def __init__(self, bus: EventBus) -> None:
         super().__init__(bus)
@@ -451,6 +504,8 @@ class IncidentSaga(Agent):
             saga.status = "compensated"
         elif event.type == "saga.resolved":
             saga.status = "resolved"
+        elif event.type == "saga.escalated":
+            saga.status = "escalated"
 
     def decide(self, event: Event) -> list[Event]:
         p = event.payload
@@ -473,6 +528,15 @@ class IncidentSaga(Agent):
             })]
         if event.type == "ticket.closed":
             return [derive(event, "saga.resolved", self.name, {"saga_id": saga.saga_id})]
+        if event.type == "incident.reopened":
+            if not saga.ticket_id or saga.status == "escalated":
+                return []
+            return [derive(event, "ticket.reopen", self.name, {
+                "saga_id": saga.saga_id, "service": saga.incident["service"], "ticket_id": saga.ticket_id,
+                "reason": p["reason"],
+            })]
+        if event.type == "ticket.reopened":
+            return [derive(event, "saga.escalated", self.name, {"saga_id": saga.saga_id})]
         if event.type in DONE and saga.status == "running":
             idx = STEPS.index(DONE[event.type])
             if idx + 1 < len(STEPS):
@@ -541,7 +605,7 @@ class IncidentSaga(Agent):
 
 class TicketAgent(Agent):
     name = "ticket-agent"
-    subscriptions = ("ticket.create", "ticket.flag", "ticket.close")
+    subscriptions = ("ticket.create", "ticket.flag", "ticket.close", "ticket.reopen")
 
     def __init__(self, bus: EventBus, tickets: FakeTicketSystem) -> None:
         super().__init__(bus)
@@ -558,6 +622,9 @@ class TicketAgent(Agent):
         if event.type == "ticket.close":
             ticket = self.tickets.close(p["ticket_id"], p["reason"])
             return [derive(event, "ticket.closed", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "url": ticket.url, "reason": p["reason"]})]
+        if event.type == "ticket.reopen":
+            ticket = self.tickets.reopen(p["ticket_id"], p["reason"])
+            return [derive(event, "ticket.reopened", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "url": ticket.url, "reason": p["reason"]})]
         ticket = self.tickets.flag(p["ticket_id"], p["reason"])
         return [derive(event, "ticket.flagged", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "reason": p["reason"]})]
 

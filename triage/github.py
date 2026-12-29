@@ -372,6 +372,21 @@ class GitHubIssues:
             ticket.notes.append(reason)
         return ticket
 
+    def reopen(self, ticket_id: str, reason: str) -> Ticket:
+        ticket = self.tickets[ticket_id]
+        if ticket.status != "needs-human":
+            number = int(ticket_id.lstrip("#"))
+            try:
+                self.client.request("PATCH", f"/issues/{number}", {"state": "open"})
+                self.client.request("POST", f"/issues/{number}/comments",
+                                    {"body": f"\U0001F501 **Reopened: the recovery did not fix it.** {_defang(reason)}"})
+                self.client.request("POST", f"/issues/{number}/labels", {"labels": ["needs-human"]})
+            except (OSError, ValueError) as exc:
+                log.warning("could not reopen issue %s on GitHub: %s", ticket_id, exc)
+            ticket.status = "needs-human"
+            ticket.notes.append(reason)
+        return ticket
+
 
 class RoutingTickets:
     """Real GitHub deploys -> GitHub Issues; simulated scenarios -> the fake ticket system."""
@@ -408,3 +423,6 @@ class RoutingTickets:
 
     def close(self, ticket_id: str, reason: str) -> Ticket:
         return (self.github if ticket_id.startswith("#") else self.fake).close(ticket_id, reason)
+
+    def reopen(self, ticket_id: str, reason: str) -> Ticket:
+        return (self.github if ticket_id.startswith("#") else self.fake).reopen(ticket_id, reason)

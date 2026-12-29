@@ -53,6 +53,13 @@ class FakeTicketSystem:
             ticket.notes.append(reason)
         return ticket
 
+    def reopen(self, ticket_id: str, reason: str) -> Ticket:
+        ticket = self.tickets[ticket_id]
+        if ticket.status != "needs-human":
+            ticket.status = "needs-human"
+            ticket.notes.append(reason)
+        return ticket
+
 
 class TeamsError(Exception):
     pass
