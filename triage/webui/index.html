@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reactive Incident Triage - live demo</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="logo">&#9889;</div>
+    <div>
+      <h1>Reactive Incident Triage</h1>
+      <p>Agents that listen to deploys, logs and alerts, and act on their own. Nobody asks them anything.</p>
+    </div>
+  </div>
+  <div class="status">
+    <label class="brain" title="Who makes the triage decision: fixed rules, or a local LLM served by Ollama">
+      &#129504; Triage brain
+      <select id="brain"><option value="rules">Rules (deterministic)</option></select>
+    </label>
+    <span class="pill" title="Simulated time (event time)">&#128338; <b id="clock">--:--:--</b></span>
+    <span class="pill" id="agentsPill"><span class="dot"></span><b id="agentsState">agents listening</b></span>
+    <span class="pill" id="runPill">idle</span>
+    <button id="resetBtn" title="Empty the event log and start again">&#8634; Clean slate</button>
+    <button id="advBtn" title="Speed, chaos buttons, time machine, manual events">&#9881; Advanced</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- LEFT: what to run -->
+  <aside class="left">
+    <div class="tabs">
+      <button class="tab active" data-tab="scenarios">Demo scenarios</button>
+      <button class="tab" data-tab="builder">Build your own</button>
+    </div>
+
+    <div class="tabpane" id="tab-scenarios">
+      <p class="lead">Run them in order. Each one starts from a clean slate and shows <b>one idea</b>.
+        Switch the <b>&#129504; Triage brain</b> (top right) to the local LLM and run any scenario again.</p>
+      <div id="scenarioList"></div>
+    </div>
+
+    <div class="tabpane hidden" id="tab-builder">
+      <p class="lead">Ship a release and decide what goes wrong. Then watch the agents react.</p>
+      <div class="card form">
+        <label class="field">Service
+          <input type="text" id="dService" value="orders-service" list="serviceNames">
+          <datalist id="serviceNames"></datalist>
+        </label>
+
+        <div class="fgroup">CI/CD (GitHub Actions)</div>
+        <label class="field">Pipeline result
+          <select id="dPipeline">
+            <option value="success">&#9989; Deploy succeeds</option>
+            <option value="tests_fail">&#129514; Tests fail (never deployed)</option>
+            <option value="fail_before">&#128721; Deploy fails before traffic switch</option>
+            <option value="fail_partial">&#128721; Deploy fails mid-rollout (3/10 pods updated)</option>
+            <option value="auto_rollback">&#128257; Health check fails, pipeline rolls back itself</option>
+          </select>
+        </label>
+        <div class="hint" id="pipelineHint"></div>
+
+        <div class="fgroup">The release</div>
+        <label class="chk"><input type="checkbox" data-f="bad_release" checked> Bad code: errors spike</label>
+        <div class="params" id="badParams">
+          <span>starts <input type="number" id="dDelay" value="60" min="0" max="900"> s after deploy</span>
+          <span><input type="number" id="dRate" value="10" min="1" max="60"> errors / min</span>
+          <span>for <input type="number" id="dDuration" value="90" min="10" max="600"> s</span>
+          <div class="hint" id="delayHint"></div>
+        </div>
+        <label class="chk"><input type="checkbox" data-f="preexisting"> It was already failing before the deploy</label>
+
+        <div class="fgroup">Monitoring</div>
+        <label class="chk"><input type="checkbox" data-f="alert" checked> A critical alert fires</label>
+        <label class="chk"><input type="checkbox" data-f="duplicate_alert"> &hellip; and is delivered twice</label>
+        <label class="chk"><input type="checkbox" data-f="refire_alert"> &hellip; and fires again later</label>
+        <label class="chk"><input type="checkbox" data-f="metric"> Error-rate metric breach</label>
+        <label class="chk"><input type="checkbox" data-f="late_logs"> Some logs arrive late</label>
+
+        <div class="fgroup">Downstream tools</div>
+        <label class="chk"><input type="checkbox" data-f="ticket_outage"> Ticketing system is down</label>
+        <label class="chk"><input type="checkbox" data-f="teams_outage"> Teams on-call channel is down</label>
+        <label class="chk"><input type="checkbox" data-f="dashboard_outage"> Status dashboard is down</label>
+
+        <div class="fgroup">Infrastructure</div>
+        <label class="chk"><input type="checkbox" data-f="crash"> The agents crash mid-incident</label>
+
+        <label class="chk fresh"><input type="checkbox" id="dFresh" checked> Start from a clean slate</label>
+        <button class="primary big" id="dRun">&#128640; Deploy</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- CENTER: what is happening -->
+  <section class="center">
+    <div class="pipeline" id="pipeline">
+      <div class="node" id="n-sources">
+        <div class="nh">&#128225; Event stream</div>
+        <div class="nr">GitHub Actions, logs, alerts, metrics</div>
+        <div class="nl">idle</div>
+      </div>
+      <div class="arrow">&#10140;</div>
+      <div class="node agent" id="n-triage-agent">
+        <div class="nh">&#129504; Triage agent</div>
+        <div class="nr">watches time windows, decides</div>
+        <div class="nl">listening</div>
+      </div>
+      <div class="arrow">&#10140;</div>
+      <div class="node agent" id="n-saga-orchestrator">
+        <div class="nh">&#129517; Saga orchestrator</div>
+        <div class="nr">runs the response, undoes on failure</div>
+        <div class="nl">listening</div>
+      </div>
+      <div class="arrow">&#10140;</div>
+      <div class="workers">
+        <div class="node agent w" id="n-ticket-agent"><div class="nh">&#127915; Ticket agent <span class="ext" id="x-ticket"></span></div><div class="nl">listening</div></div>
+        <div class="node agent w" id="n-notifier-agent"><div class="nh">&#128172; Teams agent <span class="ext" id="x-teams"></span></div><div class="nl">listening</div></div>
+        <div class="node agent w" id="n-dashboard-agent"><div class="nh">&#128202; Dashboard agent <span class="ext" id="x-dash"></span></div><div class="nl">listening</div></div>
+      </div>
+    </div>
+
+    <div class="feedhead">
+      <div class="seg">
+        <button class="segbtn active" data-feed="story">What's happening</button>
+        <button class="segbtn" data-feed="raw">Raw events</button>
+      </div>
+      <label class="muted"><input type="checkbox" id="showShield" checked> show duplicate handling &#128737;</label>
+    </div>
+    <div class="feed" id="story">
+      <div class="empty" id="storyEmpty">
+        <div class="big-emoji">&#128072;</div>
+        Pick <b>scenario 1</b> on the left and press <b>Run</b>.<br>
+        <span>The agents' work appears here in plain language.</span>
+      </div>
+    </div>
+    <div class="feed raw hidden" id="raw"></div>
+  </section>
+
+  <!-- RIGHT: results -->
+  <aside class="right" id="rightPanel">
+    <div class="history-banner" id="historyBanner"></div>
+    <div class="explain hidden" id="explain"></div>
+    <h2>Incidents</h2>
+    <div id="incidents"><div class="empty-small">No incidents yet.</div></div>
+    <h2>Services</h2>
+    <div id="services" class="services"><div class="empty-small">No services yet.</div></div>
+  </aside>
+</main>
+
+<!-- ADVANCED DRAWER -->
+<div class="drawer hidden" id="drawer">
+  <div class="drawer-head">
+    <b>&#9881; Advanced</b>
+    <button id="drawerClose" title="Close">&#10005;</button>
+  </div>
+
+  <section class="dsec">
+    <h3>Playback</h3>
+    <label class="field">Speed (simulated time)
+      <select id="speed">
+        <option value="5">5x</option><option value="10">10x</option><option value="20">20x</option>
+        <option value="60">60x</option><option value="600">600x (instant)</option>
+      </select>
+    </label>
+    <label class="field">Slow motion per agent step
+      <select id="hop">
+        <option value="0">off</option><option value="0.3">0.3 s</option><option value="0.5">0.5 s</option><option value="1">1 s</option>
+      </select>
+    </label>
+    <label class="field">Broker delivers events twice <span id="redeliveryV" class="pill small"></span>
+      <input type="range" id="redelivery" min="0" max="0.9" step="0.1">
+    </label>
+    <button id="stopBtn">&#10074;&#10074; Stop current run</button>
+  </section>
+
+  <section class="dsec">
+    <h3>Chaos</h3>
+    <label class="chk"><input type="checkbox" id="teamsDown"> Teams completely down</label>
+    <div class="row">
+      <button class="danger" id="crashBtn">&#9889; Crash agents</button>
+      <button class="ok" id="restartBtn">&#9851; Restart agents</button>
+    </div>
+    <button id="replayBtn" title="Redeliver every logged event to every agent">&#8634; Replay the whole log (no new side effects)</button>
+  </section>
+
+  <section class="dsec" id="timeMachine">
+    <h3>&#9194; Time machine</h3>
+    <p class="hint">Rebuilds the right panel from the first N events of the log. Nothing else is stored.</p>
+    <div class="row">
+      <button id="ttBack" title="Previous event">&#9664;</button>
+      <input type="range" id="tt" min="0" max="0" value="0">
+      <button id="ttFwd" title="Next event">&#9654;</button>
+    </div>
+    <div class="row">
+      <span class="pill">event <b id="ttPos">0</b> / <span id="ttTotal">0</span></span>
+      <button id="ttLive" class="primary" disabled>&#9679; Back to live</button>
+    </div>
+    <div class="tt-event" id="ttEvent">Drag the slider to go back in time.</div>
+  </section>
+
+  <section class="dsec">
+    <h3>Send single events</h3>
+    <label class="field">Service <input type="text" id="service" value="orders-service" list="serviceNames"></label>
+    <div class="grid2">
+      <button data-inject="deploy">&#128640; Deploy</button>
+      <button data-inject="errors">&#128165; 8 errors</button>
+      <button data-inject="alert">&#128680; Alert</button>
+      <button data-inject="metric">&#128200; Metric breach</button>
+      <button data-inject="duplicate-alert">&#128257; Duplicate alert</button>
+      <button data-inject="refire-alert">&#128260; Re-fire alert</button>
+      <button data-inject="advance">&#9200; +6 minutes</button>
+    </div>
+  </section>
+
+  <section class="dsec">
+    <h3>Recorded production stream</h3>
+    <p class="hint">91 events, 5 services at once. Busy: better for Q&amp;A than for a first demo.</p>
+    <button id="playRecorded">&#9654; Play the recorded stream</button>
+  </section>
+</div>
+
+<div id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
