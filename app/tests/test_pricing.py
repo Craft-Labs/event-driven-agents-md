@@ -15,6 +15,9 @@ class PricingTests(unittest.TestCase):
     def test_free_shipping_from_100(self):
         self.assertEqual(order_total([{"price": 100.0, "qty": 1}], "USD"), 100.0)
 
+    def test_eur_free_shipping_from_90(self):
+        self.assertEqual(order_total([{"price": 90.0, "qty": 1}], "EUR"), 108.9)
+
     def test_unknown_currency_is_rejected(self):
         with self.assertRaises(ValueError):
             order_total([], "JPY")
