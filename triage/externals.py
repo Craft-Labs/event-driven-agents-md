@@ -12,6 +12,7 @@ class Ticket:
     body: str
     status: str = "open"
     notes: list[str] = field(default_factory=list)
+    url: str = ""
 
 
 class TicketSystemError(Exception):
@@ -27,7 +28,7 @@ class FakeTicketSystem:
         self.create_calls = 0
         self.down = False
 
-    def create(self, idempotency_key: str, title: str, body: str) -> Ticket:
+    def create(self, idempotency_key: str, title: str, body: str, meta: dict | None = None) -> Ticket:
         self.create_calls += 1
         if self.down:
             raise TicketSystemError("503 ticketing API unavailable")

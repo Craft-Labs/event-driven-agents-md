@@ -53,7 +53,8 @@ def project(events: Iterable[Event]) -> dict[str, Any]:
                 commands[e.id] = p
             case "ticket.created":
                 title = commands.get(e.causation_id or "", {}).get("title", p["saga_id"])
-                tickets.setdefault(p["ticket_id"], {"saga_id": p["saga_id"], "title": title, "status": "open", "note": None})
+                tickets.setdefault(p["ticket_id"], {"saga_id": p["saga_id"], "title": title, "status": "open", "note": None,
+                                                    "url": p.get("url", "")})
             case "ticket.flagged":
                 tickets[p["ticket_id"]]["status"] = "flagged"
                 tickets[p["ticket_id"]]["note"] = p.get("reason")

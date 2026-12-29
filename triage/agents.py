@@ -468,8 +468,9 @@ class IncidentSaga(Agent):
         if step == "ticket":
             payload |= {
                 "idempotency_key": saga.saga_id,
-                "title": f"[{service}] error spike after {inc['from_version']} - rollback suggested",
+                "title": f"[{service}] incident after release {inc['from_version']}: rollback to {inc['to_version']} suggested",
                 "body": f"{inc['reason']} Suggested: roll back to {inc['to_version']} (confidence {inc['confidence']}).",
+                "meta": {k: inc.get(k) for k in ("deploy_id", "from_version", "to_version")},
             }
         elif step == "notify":
             payload |= {
@@ -515,10 +516,10 @@ class TicketAgent(Agent):
         p = event.payload
         if event.type == "ticket.create":
             try:
-                ticket = self.tickets.create(p["idempotency_key"], p["title"], p["body"])
+                ticket = self.tickets.create(p["idempotency_key"], p["title"], p["body"], p.get("meta"))
             except TicketSystemError as exc:
                 return [derive(event, "ticket.failed", self.name, {"saga_id": p["saga_id"], "service": p["service"], "error": str(exc)})]
-            return [derive(event, "ticket.created", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id})]
+            return [derive(event, "ticket.created", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "url": ticket.url})]
         ticket = self.tickets.flag(p["ticket_id"], p["reason"])
         return [derive(event, "ticket.flagged", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "reason": p["reason"]})]
 

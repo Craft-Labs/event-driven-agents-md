@@ -70,6 +70,54 @@ The screen has three parts:
 
 The server binds to `127.0.0.1` only. It checks the `Host` header, sends a strict CSP, requires a JSON `Content-Type` on POSTs, and validates every input.
 
+## Live mode: a real app, a real pipeline, real GitHub Issues
+
+The repo contains a small **sample service** ([app/orders_service/pricing.py](app/orders_service/pricing.py)) and a **GitHub Actions pipeline** ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)) that you can break on purpose. In live mode the agents react to the *real* workflow runs and open *real* GitHub Issues.
+
+```mermaid
+flowchart LR
+  U[You: Run workflow<br/>chaos=...] --> GHA[GitHub Actions<br/>deploy.yml]
+  GHA -->|workflow_job webhooks| FWD[gh webhook forward<br/>no public URL needed]
+  FWD -->|POST /webhook/github<br/>HMAC-signed| AG[Triage agents<br/>local]
+  AG -->|deploy finished| PROD[Production simulator<br/>runs the deployed commit's code]
+  PROD -->|real exceptions → log.error| AG
+  AG -->|incident| ISS[GitHub Issues<br/>labels, run link, rollback command]
+```
+
+**Setup (once):**
+
+```powershell
+gh auth login                                  # an account with admin rights on the repo
+gh extension install cli/gh-webhook            # forwards real webhooks to localhost
+```
+
+**Run:**
+
+```powershell
+python -m triage.web --github Craft-Labs/event-driven-agents-md   # add --ollama for the local LLM
+```
+
+Open the **🔴 Live** tab, pick what should go wrong and press **Run on GitHub Actions**. You can also use the *Run workflow* button in the Actions tab.
+
+| `chaos` input | What the pipeline does | What the agents do |
+|---|---|---|
+| `none` | Tests, upload, rollout, health check: all green | Production serves the new commit; nothing to do |
+| `fail-tests` | Unit tests fail | Ignore it: nothing reached production |
+| `fail-before-rollout` | Registry push fails | Investigate the pipeline, no rollback |
+| `fail-mid-rollout` | Rollout dies with 3/10 pods updated | Immediate rollback suggestion and a **GitHub Issue** |
+| `failed-health-check` | Health check fails, pipeline rolls back by itself | Stand down: no second rollback |
+| `runtime-bug` | Pipeline green, but the new code throws in production | Error spike linked to the deploy → **GitHub Issue** |
+
+You can also push a real bug, for example break the `GBP` branch in `pricing.py`. The tests don't cover GBP, so CI stays green and only production fails, exactly like the real world.
+
+**How it works**
+
+- **Webhooks in:** `gh webhook forward` creates a temporary repo webhook and relays `workflow_job` deliveries to `POST /webhook/github`. Each delivery is verified with an HMAC secret generated per session.
+- **Anti-corruption layer:** [triage/github.py](triage/github.py) translates the GitHub payloads into the same domain events used everywhere else (`deployment.started/finished/failed/rolled_back`, `pipeline.failed`). The GitHub delivery id becomes the event id, so webhook redeliveries are idempotent for free.
+- **Production:** [triage/production.py](triage/production.py) sends synthetic orders to the code of the *deployed commit*, loaded with `git show <sha>:app/orders_service/pricing.py`. Real exceptions become `log.error` events.
+- **Issues out:** incidents from real deploys become GitHub Issues with the labels `incident`, `rollback-suggested` and, after a compensation, `needs-human`. Each issue includes the run link, the deployed commit and the exact rollback command. Simulated scenarios keep using the fake ticket system, so demos never spam the repo.
+- **Human in the loop:** the agent only suggests. **Roll back** in the Live tab, or the command in the issue, redeploys the previous commit (`workflow_dispatch` with `sha=`).
+
 ## Architecture
 
 ```mermaid
@@ -119,5 +167,6 @@ flowchart LR
 ## Scope and limitations
 
 - The bus is in-process (asyncio queues), not Kafka/NATS, and the log is a JSONL file. The interfaces mirror the real thing: append, subscribe with catch-up, and per-consumer offsets/inbox.
-- Ticketing, Teams and the dashboard are fakes.
+- Teams and the dashboard are fakes. Ticketing is fake in the simulated scenarios and real GitHub Issues in live mode.
+- "Production" in live mode is a local simulator that executes the deployed commit's code. Nothing is deployed to real infrastructure.
 - The LLM call is synchronous inside the agent. In production, run it off the event loop (a worker pool) and record its decision as an event. That recording is already in place: `triage.decision_made` is replayed on restart and never recomputed.

@@ -10,6 +10,15 @@ function el(tag, cls, text) {
   return e;
 }
 function badge(text, color) { return el("span", "badge b-" + color, text); }
+function ghLink(url, text) {
+  // Only ever link to github.com: URLs come from webhook payloads.
+  if (!url || !url.startsWith("https://github.com/")) return el("span", null, text);
+  const a = el("a", null, text);
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
 function shortModel(name) {
   const base = name.split("/").pop().split(":")[0].replace(/-gguf$/i, "");
   return base || name;
@@ -252,6 +261,7 @@ function addStory(m) {
   if (m.detail) body.append(el("div", "dd", m.detail));
   const meta = el("div", "meta", m.clock);
   if (m.service) meta.append(el("span", "svcname", m.service));
+  if (m.url) meta.append(ghLink(m.url, "open \u2197"));
   row.append(el("div", "ic", m.icon), body, meta);
   appendTo($("#story"), row);
 }
@@ -351,7 +361,7 @@ function renderWorld(s) {
       const ticket = s.tickets.find((tk) => tk.saga_id === key);
       if (ticket) {
         const tl = el("div", "inc-ticket");
-        tl.append(document.createTextNode(ticket.id + " "), badge(ticket.status, ticket.status === "open" ? "blue" : "orange"));
+        tl.append(ghLink(ticket.url, ticket.id), document.createTextNode(" "), badge(ticket.status, ticket.status === "open" ? "blue" : "orange"));
         card.append(tl);
         ticket.notes.forEach((n) => card.append(el("div", "inc-note", "\u26A0 " + n)));
       }
@@ -405,6 +415,60 @@ $("#brain").onchange = async (e) => {
   if (!(await api("/api/settings", body)) && live) renderBrain(live);
 };
 
+// ---------------------------------------------------------------- live GitHub mode
+const CHAOS_HINT = {
+  none: "A healthy deploy. Production keeps serving without errors.",
+  "fail-tests": "Unit tests fail. Nothing reaches production, so the agent ignores it.",
+  "fail-before-rollout": "The registry push fails before any pod changes: investigate the pipeline, no rollback.",
+  "fail-mid-rollout": "3/10 pods updated, then the rollout dies: mixed versions, immediate rollback suggestion and a GitHub Issue.",
+  "failed-health-check": "The health check fails and the pipeline rolls back by itself: the agent stands down.",
+  "runtime-bug": "The pipeline is green, but the new code throws errors in production: the agent links the spike to the deploy and opens a GitHub Issue.",
+};
+let chaosSig = "";
+function setLink(sel, url, text) {
+  const a = $(sel);
+  a.textContent = text;
+  if (url && url.startsWith("https://github.com/")) a.href = url;
+}
+function renderLive(s) {
+  const g = s.github;
+  $("#liveOff").classList.toggle("hidden", !!g);
+  $("#liveOn").classList.toggle("hidden", !g);
+  $("#livePill").classList.toggle("hidden", !g);
+  if (!g) return;
+  $("#livePill").textContent = "\uD83D\uDD34 LIVE \u00B7 " + g.repo;
+  setLink("#liveRepo", g.url, g.repo);
+  setLink("#liveActions", g.actions_url, "Actions \u2197");
+  setLink("#liveIssues", g.issues_url, "Issues \u2197");
+  const fw = $("#liveForwarder");
+  fw.textContent = g.forwarder;
+  fw.className = "pill small " + (g.forwarder === "running" ? "ok" : g.forwarder.startsWith("missing") || g.forwarder.startsWith("stopped") ? "bad" : "");
+  $("#liveWebhooks").textContent = g.webhooks + " webhook deliveries received (gh webhook forward, HMAC-signed)";
+  const sig = g.chaos_options.join();
+  if (sig !== chaosSig) {
+    chaosSig = sig;
+    $("#liveChaos").replaceChildren(...g.chaos_options.map((c) => { const o = el("option", null, c); o.value = c; return o; }));
+    $("#liveChaos").onchange();
+  }
+  const p = g.production;
+  const rows = [
+    ["Serving", p.stable || "nothing deployed yet"],
+    ["Canary", p.canary ? p.canary + " (" + Math.round(p.canary_share * 100) + "% of pods)" : "-"],
+    ["Chaos", p.chaos],
+    ["Requests", p.requests],
+    ["Errors", p.errors + (p.requests ? " (" + Math.round((100 * p.errors) / p.requests) + "%)" : "")],
+  ];
+  $("#liveProd").replaceChildren(...rows.flatMap(([k, v]) => [el("span", "k", k), el("span", null, v)]));
+  const rb = $("#liveRollback");
+  rb.disabled = !g.rollback_to;
+  rb.textContent = g.rollback_to ? "\u21A9 Roll back: redeploy " + g.rollback_to_short : "\u21A9 Roll back (no previous release yet)";
+}
+$("#liveChaos").onchange = () => ($("#liveChaosHint").textContent = CHAOS_HINT[$("#liveChaos").value] || "");
+$("#liveRun").onclick = () => { hideExplain(); activeScenario = null; api("/api/github/dispatch", { chaos: $("#liveChaos").value }); };
+$("#liveRollback").onclick = () => {
+  if (live && live.github && live.github.rollback_to) api("/api/github/dispatch", { chaos: "none", sha: live.github.rollback_to });
+};
+
 // ---------------------------------------------------------------- live state
 let live = null;
 let travel = null;
@@ -426,6 +490,7 @@ function render(s) {
   $("#redeliveryV").textContent = Math.round(s.redelivery_rate * 100) + "%";
   $("#teamsDown").checked = s.teams_down;
   renderBrain(s);
+  renderLive(s);
   renderPipeline(s);
 
   $("#tt").max = s.log_size;

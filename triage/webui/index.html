@@ -21,6 +21,7 @@
       &#129504; Triage brain
       <select id="brain"><option value="rules">Rules (deterministic)</option></select>
     </label>
+    <span class="pill live hidden" id="livePill" title="Receiving real GitHub Actions webhooks">&#128308; LIVE</span>
     <span class="pill" title="Simulated time (event time)">&#128338; <b id="clock">--:--:--</b></span>
     <span class="pill" id="agentsPill"><span class="dot"></span><b id="agentsState">agents listening</b></span>
     <span class="pill" id="runPill">idle</span>
@@ -35,6 +36,47 @@
     <div class="tabs">
       <button class="tab active" data-tab="scenarios">Demo scenarios</button>
       <button class="tab" data-tab="builder">Build your own</button>
+      <button class="tab" data-tab="live">&#128308; Live</button>
+    </div>
+
+    <div class="tabpane hidden" id="tab-live">
+      <div class="card" id="liveOff">
+        <b>Live mode is off.</b>
+        <p class="hint">Restart with your repository to receive real GitHub Actions webhooks and open real GitHub Issues:</p>
+        <pre class="code">python -m triage.web --github OWNER/REPO</pre>
+        <p class="hint">Needs the GitHub CLI logged in and the webhook extension: <span class="mono">gh extension install cli/gh-webhook</span></p>
+      </div>
+      <div class="hidden" id="liveOn">
+        <p class="lead">Real GitHub Actions runs of <a id="liveRepo" target="_blank" rel="noopener noreferrer"></a>.
+          Incidents become real <b>GitHub Issues</b>.</p>
+        <div class="card">
+          <div class="row-between"><b>Webhooks</b><span class="pill small" id="liveForwarder"></span></div>
+          <div class="hint" id="liveWebhooks"></div>
+          <div class="links">
+            <a id="liveActions" target="_blank" rel="noopener noreferrer">Actions &#8599;</a>
+            <a id="liveIssues" target="_blank" rel="noopener noreferrer">Issues &#8599;</a>
+          </div>
+        </div>
+        <div class="card">
+          <b>1. Break the pipeline</b>
+          <label class="field">What should go wrong?
+            <select id="liveChaos"></select>
+          </label>
+          <div class="hint" id="liveChaosHint"></div>
+          <button class="primary big" id="liveRun">&#9654; Run on GitHub Actions</button>
+        </div>
+        <div class="card">
+          <b>2. Production</b>
+          <div class="prod" id="liveProd"></div>
+        </div>
+        <div class="card">
+          <b>3. You decide</b>
+          <p class="hint">The agent only suggests. Redeploying the previous release is a human call.</p>
+          <button id="liveRollback" disabled>&#8617; Roll back</button>
+        </div>
+        <p class="hint">Or push a real bug: break the GBP branch in <span class="mono">app/orders_service/pricing.py</span>.
+          Tests don't cover GBP, so CI stays green and only production fails.</p>
+      </div>
     </div>
 
     <div class="tabpane" id="tab-scenarios">

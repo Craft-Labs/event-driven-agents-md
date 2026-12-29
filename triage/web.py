@@ -11,7 +11,9 @@ import itertools
 import json
 import queue
 import re
+import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,7 +21,7 @@ import uuid
 import webbrowser
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +32,12 @@ from urllib.parse import parse_qs, urlsplit
 from .agents import TriageAgent
 from .demo import INPUT_TYPES, describe
 from .events import Event
-from .externals import FakeTeams
+from .externals import FakeTeams, FakeTicketSystem
+from .github import (
+    CHAOS_OPTIONS, DELIVERY_RE, SHA_RE, GitHubAdapter, GitHubClient, GitHubIssues, RoutingTickets, gh_token,
+    verify_signature,
+)
+from .production import ProductionSimulator
 from .projection import project
 from .reasoner import HeuristicReasoner, OllamaReasoner, Reasoner
 from .runtime import Externals, TriageSystem
@@ -72,6 +79,76 @@ PIPELINE_OUTCOMES = {
 
 class Conflict(Exception):
     pass
+
+
+MAX_WEBHOOK_BODY = 5_000_000
+
+
+@dataclass
+class LiveGitHub:
+    """Everything needed to plug the agents into a real GitHub repository."""
+
+    repo: str
+    client: GitHubClient
+    adapter: GitHubAdapter
+    issues: GitHubIssues
+    production: ProductionSimulator
+    secret: str = field(default_factory=lambda: secrets.token_hex(32))
+    forwarder: str = "not started"
+    webhooks: int = 0
+    proc: subprocess.Popen[str] | None = None
+
+    @classmethod
+    def connect(cls, repo: str, repo_dir: Path) -> LiveGitHub:
+        client = GitHubClient(repo, gh_token())
+        adapter = GitHubAdapter(client)
+        return cls(repo, client, adapter, GitHubIssues(client, adapter), ProductionSimulator(repo_dir))
+
+    def run_forwarder(self, port: int, on_change: Callable[[], None]) -> None:
+        """Relay real GitHub webhooks to this local server with `gh webhook forward` (no public URL needed)."""
+        listed = subprocess.run(["gh", "extension", "list"], capture_output=True, text=True, timeout=30)
+        if "webhook" not in listed.stdout:
+            self.forwarder = "missing: run `gh extension install cli/gh-webhook`"
+            on_change()
+            return
+        self.proc = subprocess.Popen(
+            ["gh", "webhook", "forward", f"--repo={self.repo}", "--events=workflow_job",
+             f"--url=http://localhost:{port}/webhook/github", f"--secret={self.secret}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self.forwarder = "starting"
+        on_change()
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            line = line.strip()
+            if line:
+                print(f"[gh webhook forward] {line}")
+            if "Forwarding" in line or "forwarding" in line:
+                self.forwarder = "running"
+                on_change()
+        self.forwarder = f"stopped (exit code {self.proc.wait()})"
+        on_change()
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def rollback_target(self) -> str | None:
+        """Previous commit of the latest deploy: what a human would redeploy to roll back."""
+        for deploy in reversed(list(self.adapter.deploys.values())):
+            if deploy.get("previous_sha"):
+                return deploy["previous_sha"]
+        return None
+
+    def snapshot(self) -> dict[str, Any]:
+        base = f"https://github.com/{self.repo}"
+        target = self.rollback_target()
+        return {
+            "repo": self.repo, "url": base, "actions_url": f"{base}/actions", "issues_url": f"{base}/issues",
+            "forwarder": self.forwarder, "webhooks": self.webhooks, "chaos_options": list(CHAOS_OPTIONS),
+            "rollback_to": target, "rollback_to_short": target[:7] if target else None,
+            "production": self.production.snapshot(),
+        }
 
 
 def _category(e: Event) -> str:
@@ -154,8 +231,9 @@ class Hub:
 class Simulator:
     """Owns the asyncio loop (in a background thread) and the running TriageSystem."""
 
-    def __init__(self, hub: Hub, ollama_model: str | None = None) -> None:
+    def __init__(self, hub: Hub, ollama_model: str | None = None, github: LiveGitHub | None = None) -> None:
         self.hub = hub
+        self.github = github
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True, name="sim-loop").start()
         self.ollama_models = self._discover_models()
@@ -173,6 +251,59 @@ class Simulator:
         self._serial = asyncio.Lock()  # one publisher at a time keeps the simulated clock coherent
         self.mute = False
         self.call(self.reset({}))
+        if github:
+            self.call(self._start_traffic())
+
+    async def _start_traffic(self) -> None:
+        self._traffic = self.loop.create_task(self._traffic_loop(), name="production-traffic")
+
+    async def _traffic_loop(self) -> None:
+        """Live mode: keep sending synthetic orders to whatever commit is deployed."""
+        assert self.github is not None
+        prod = self.github.production
+        tick = 0
+        while True:
+            await asyncio.sleep(1 / prod.rps)
+            tick += 1
+            try:
+                error = await asyncio.to_thread(prod.serve_one)
+            except Exception:  # never let the traffic loop die
+                continue
+            if error:
+                await self.sys.bus.publish(prod.error_event(error))
+                await self.sys.bus.drain()
+                self.push_state()
+            elif tick % 4 == 0:
+                self.push_state()
+
+    async def ingest_github(self, events: list[Event]) -> None:
+        assert self.github is not None
+        if self.github.webhooks == 0:
+            self._notice("success", "Connected to GitHub", f"Receiving real workflow webhooks from {self.github.repo}.")
+        self.github.webhooks += 1
+        for e in events:
+            self.github.production.on_event(e)
+            await self.sys.bus.publish(e)
+            await self.sys.bus.drain()
+        self.push_state()
+
+    async def github_dispatch(self, body: dict[str, Any]) -> None:
+        if self.github is None:
+            raise Conflict("Live mode is off. Start with: python -m triage.web --github OWNER/REPO")
+        chaos = str(body.get("chaos", "none"))
+        if chaos not in CHAOS_OPTIONS:
+            raise ValueError(f"chaos must be one of {', '.join(CHAOS_OPTIONS)}")
+        sha = str(body.get("sha") or "")
+        if sha and not SHA_RE.match(sha):
+            raise ValueError("sha must be a commit hash")
+        try:
+            await asyncio.to_thread(self.github.client.dispatch, chaos, sha)
+        except OSError as exc:
+            raise Conflict(f"GitHub refused the workflow dispatch: {exc}") from exc
+        what = f"redeploy {sha[:7]} (rollback)" if sha else f"chaos={chaos}"
+        self._notice("info", f"Triggered GitHub Actions: {what}",
+                     "The run appears in the Actions tab in a few seconds; its webhooks will show up here.")
+        self.push_state()
 
     def call(self, coro: Awaitable[Any], timeout: float = 180) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)  # type: ignore[arg-type]
@@ -267,11 +398,13 @@ class Simulator:
         )
 
     # --- human-readable story feed ---------------------------------------
-    def _publish_story(self, ts: datetime, service: str, icon: str, title: str, detail: str, tone: str, by: str = "") -> str:
+    def _publish_story(self, ts: datetime, service: str, icon: str, title: str, detail: str, tone: str,
+                       by: str = "", url: str = "") -> str:
         sid = f"s{next(self._story_seq)}"
         self.hub.publish(
             {"kind": "story", "id": sid, "clock": f"{ts:%H:%M:%S}", "service": service,
-             "icon": icon, "title": title, "detail": detail, "tone": tone, "by": by}
+             "icon": icon, "title": title, "detail": detail, "tone": tone, "by": by,
+             "url": url if url.startswith("https://github.com/") else ""}
         )
         return sid
 
@@ -299,6 +432,8 @@ class Simulator:
             match t:
                 case "deployment.started":
                     via = f"GitHub Actions {p['workflow']} run #{p['run_id']}. " if p.get("workflow") else ""
+                    if p.get("chaos") not in (None, "none"):
+                        via += f"Chaos requested: {p['chaos']}. "
                     item = ("\U0001F680", f"{svc}: deploying {p['version']}", f"{via}Replacing {p['previous_version']}.", "info")
                 case "deployment.failed":
                     scope = (f"mid-rollout: {p.get('updated')}/{p.get('total')} instances already on {p['version']}"
@@ -333,7 +468,11 @@ class Simulator:
                 case "saga.started":
                     item = ("\U0001F9ED", "Saga started", "1) open a ticket, 2) page on-call, 3) update the status dashboard", "info")
                 case "ticket.created":
-                    item = ("\U0001F3AB", f"Ticket {p['ticket_id']} opened", "", "ok")
+                    if p["ticket_id"].startswith("#"):
+                        item = ("\U0001F3AB", f"GitHub Issue {p['ticket_id']} opened",
+                                "Labels: incident, rollback-suggested. It links the run and the commit to roll back to.", "ok")
+                    else:
+                        item = ("\U0001F3AB", f"Ticket {p['ticket_id']} opened", "", "ok")
                 case "notification.sent":
                     item = ("\U0001F4AC", f"On-call engineer paged in {p['channel']}", "", "ok")
                 case "dashboard.updated":
@@ -366,7 +505,7 @@ class Simulator:
         elif kind == "duplicate" and t != "log.error":
             item = ("\U0001F6E1\uFE0F", f"{kw['agent']} ignored a duplicate delivery", f"{t} was already processed (inbox check).", "shield")
         if item:
-            self._publish_story(e.ts, svc, *item, by=by)
+            self._publish_story(e.ts, svc, *item, by=by, url=str(p.get("url") or p.get("run_url") or ""))
 
     def _snapshot(self) -> dict[str, Any]:
         store = self.sys.store
@@ -399,12 +538,13 @@ class Simulator:
             "incidents": view["incidents"],
             "sagas": view["sagas"],
             "tickets": [
-                {"id": t.id, "saga_id": t.idempotency_key, "title": t.title, "status": t.status, "notes": t.notes}
+                {"id": t.id, "saga_id": t.idempotency_key, "title": t.title, "status": t.status, "notes": t.notes, "url": t.url}
                 for t in ex.tickets.tickets.values()
             ],
             "teams": ex.teams.messages[-8:],
             "teams_attempts": ex.teams.attempts,
             "dashboard": ex.dashboard.status,
+            "github": self.github.snapshot() if self.github else None,
         }
 
     def push_state(self) -> None:
@@ -430,7 +570,7 @@ class Simulator:
             "sagas": view["sagas"],
             "tickets": [
                 {"id": tid, "saga_id": t["saga_id"], "title": t["title"], "status": t["status"],
-                 "notes": [t["note"]] if t["note"] else []}
+                 "notes": [t["note"]] if t["note"] else [], "url": t.get("url", "")}
                 for tid, t in view["tickets"].items()
             ],
             "teams": view["teams"][-8:],
@@ -538,7 +678,8 @@ class Simulator:
         if self.data_dir:
             shutil.rmtree(self.data_dir, ignore_errors=True)
         self.data_dir = Path(tempfile.mkdtemp(prefix="triage-ui-"))
-        self.externals = Externals(teams=FakeTeams())
+        tickets = RoutingTickets(self.github.issues) if self.github else FakeTicketSystem()
+        self.externals = Externals(tickets=tickets, teams=FakeTeams())
         self.clock = at("09:58:00")
         self.stats = dict.fromkeys(("redeliver", "duplicate", "republish", "refire", "wait"), 0)
         self.alert_seq = itertools.count(2001)
@@ -930,6 +1071,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/inject": Simulator.inject,
         "/api/playbook": Simulator.playbook,
         "/api/simulate-deploy": Simulator.simulate_deploy,
+        "/api/github/dispatch": Simulator.github_dispatch,
     }
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -975,6 +1117,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._host_ok():
             return self._json(HTTPStatus.FORBIDDEN, {"error": "bad host"})
+        if self.path == "/webhook/github":
+            return self._github_webhook()
         # Requiring JSON forces a CORS preflight, which we never grant: blocks cross-site POSTs.
         if not self.headers.get("Content-Type", "").startswith("application/json"):
             return self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "application/json required"})
@@ -995,7 +1139,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         self._json(HTTPStatus.OK, {"ok": True})
 
-    def _stream(self) -> None:
+    def _github_webhook(self) -> None:
+        gh = self.sim.github
+        if gh is None:
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "live mode is off"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_WEBHOOK_BODY:
+            return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body too large"})
+        body = self.rfile.read(length)
+        # Only deliveries signed with our per-session secret are accepted.
+        if not verify_signature(gh.secret, body, self.headers.get("X-Hub-Signature-256")):
+            return self._json(HTTPStatus.UNAUTHORIZED, {"error": "bad signature"})
+        event_name = self.headers.get("X-GitHub-Event", "")
+        delivery = self.headers.get("X-GitHub-Delivery", "")
+        if not DELIVERY_RE.match(delivery):
+            return self._json(HTTPStatus.BAD_REQUEST, {"error": "bad delivery id"})
+        if event_name == "ping":
+            return self._json(HTTPStatus.OK, {"ok": True})
+        try:
+            events = gh.adapter.translate(event_name, delivery, json.loads(body))
+        except (ValueError, KeyError, TypeError) as exc:
+            return self._json(HTTPStatus.BAD_REQUEST, {"error": f"unexpected payload: {exc}"})
+        self.sim.call(self.sim.ingest_github(events))
+        self._json(HTTPStatus.ACCEPTED, {"events": [e.type for e in events]})
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1033,12 +1199,21 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--ollama", nargs="?", const="", default=None, metavar="MODEL",
                     help="start with a local Ollama model as the triage reasoner (default: first installed model)")
+    ap.add_argument("--github", metavar="OWNER/REPO", default=None,
+                    help="live mode: receive this repo's GitHub Actions webhooks and open real GitHub Issues")
     args = ap.parse_args(argv)
+
+    live = None
+    if args.github:
+        try:
+            live = LiveGitHub.connect(args.github, Path(__file__).resolve().parents[1])
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
+            sys.exit(f"Live mode needs the GitHub CLI logged in (`gh auth login`): {exc}")
 
     hub = Hub()
     Handler.hub = hub
     try:
-        Handler.sim = Simulator(hub, ollama_model=args.ollama)
+        Handler.sim = Simulator(hub, ollama_model=args.ollama, github=live)
     except Conflict as exc:
         sys.exit(str(exc))
     Handler.allowed_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
@@ -1050,6 +1225,11 @@ def main(argv: list[str] | None = None) -> None:
     server.daemon_threads = True
     url = f"http://127.0.0.1:{args.port}"
     print(f"Incident-triage simulator running at {url}  (Ctrl+C to stop)")
+    if live:
+        sim = Handler.sim
+        threading.Thread(target=live.run_forwarder, args=(args.port, lambda: sim.loop.call_soon_threadsafe(sim.push_state)),
+                         daemon=True, name="gh-webhook-forward").start()
+        print(f"Live mode: {live.repo} -> webhooks via `gh webhook forward`, incidents -> GitHub Issues")
     if not args.no_browser:
         webbrowser.open(url)
     try:
@@ -1057,6 +1237,8 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if live:
+            live.stop()
         server.server_close()
 
 
