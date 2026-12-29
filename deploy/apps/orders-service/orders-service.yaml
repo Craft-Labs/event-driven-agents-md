@@ -6,10 +6,10 @@ metadata:
   name: orders-service
   labels: {app: orders-service}
   annotations:
-    triage/release: "b30c882" # release: label
-    triage/sha: "b30c882e638102a6c3c6419a1d7c9c0982bf1639" # release: sha
-    triage/chaos: "none" # release: chaos
-    triage/run-url: "https://github.com/Craft-Labs/event-driven-agents-md/actions/runs/52545400151" # release: run-url
+    triage/release: "bfceb45+crashloop" # release: label
+    triage/sha: "bfceb4536bed03c0bac9141bdf94cace32fa625d" # release: sha
+    triage/chaos: "crashloop" # release: chaos
+    triage/run-url: "https://github.com/Craft-Labs/event-driven-agents-md/actions/runs/52577471135" # release: run-url
 spec:
   replicas: 3
   progressDeadlineSeconds: 60
@@ -28,12 +28,12 @@ spec:
     spec:
       containers:
         - name: orders-service
-          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:b30c882e638102a6c3c6419a1d7c9c0982bf1639 # release: image
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:bfceb4536bed03c0bac9141bdf94cace32fa625d # release: image
           imagePullPolicy: IfNotPresent
           ports: [{containerPort: 8080, name: http}]
           env:
-            - {name: RELEASE, value: "b30c882"} # release: env-release
-            - {name: CHAOS, value: "none"} # release: env-chaos
+            - {name: RELEASE, value: "bfceb45+crashloop"} # release: env-release
+            - {name: CHAOS, value: "crashloop"} # release: env-chaos
           readinessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 3
@@ -72,7 +72,7 @@ spec:
     spec:
       containers:
         - name: loadgen
-          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:b30c882e638102a6c3c6419a1d7c9c0982bf1639 # release: image
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:bfceb4536bed03c0bac9141bdf94cace32fa625d # release: image
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "orders_service.loadgen"]
           env:
