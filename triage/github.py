@@ -291,6 +291,7 @@ class GitHubIssues:
         deploy = self.adapter.deploys.get(meta.get("deploy_id", "")) if self.adapter else None
         if deploy:
             lines += ["", f"- **Pipeline run:** {deploy['run_url']}", f"- **Deployed commit:** `{deploy['sha']}`"]
+            lines += self._change_lines(deploy["sha"])
             if deploy.get("previous_sha"):
                 chaos = deploy.get("previous_chaos", "none")
                 cmd = f"gh workflow run {getattr(self.adapter, 'workflow_file', WORKFLOW_FILE)} -R {self.client.repo} -f sha={deploy['previous_sha']}"
@@ -302,6 +303,26 @@ class GitHubIssues:
                     "```sh", cmd, "```",
                 ]
         return "\n".join(lines)
+
+    def _change_lines(self, sha: str) -> list[str]:
+        """The pull request that brought this commit to main, so on-call knows which change to look at."""
+        if not SHA_RE.match(sha or ""):
+            return []
+        try:
+            pulls = self.client.request("GET", f"/commits/{sha}/pulls") or []
+            merged = [p for p in pulls if p.get("merged_at")]
+            if not merged:
+                return []
+            pr = merged[0]
+            files = self.client.request("GET", f"/pulls/{int(pr['number'])}/files?per_page=20") or []
+        except (OSError, ValueError) as exc:
+            log.warning("could not find the pull request of %s: %s", sha, exc)
+            return []
+        author = (pr.get("user") or {}).get("login", "?")
+        lines = [f"- **Introduced by:** #{int(pr['number'])} {_defang(pr.get('title', ''))} (author: {_defang(author)})"]
+        if files:
+            lines.append("- **Changed files:** " + ", ".join(f"`{f['filename']}`" for f in files[:10]))
+        return lines
 
     def create(self, idempotency_key: str, title: str, body: str, meta: dict[str, Any] | None = None) -> Ticket:
         self.create_calls += 1

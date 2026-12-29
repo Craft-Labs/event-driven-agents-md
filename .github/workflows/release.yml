@@ -5,6 +5,8 @@ name: Release orders-service
 run-name: "Release orders-service · chaos=${{ inputs.chaos || 'none' }} · sha=${{ inputs.sha || github.sha }}"
 
 on:
+  pull_request:
+    paths: ["app/**"]
   push:
     branches: [main]
     paths: ["app/**", ".github/workflows/release.yml"]
@@ -54,6 +56,7 @@ jobs:
   release:
     name: release
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
