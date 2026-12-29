@@ -7,7 +7,7 @@ import inspect
 import logging
 from collections import defaultdict, deque
 from collections.abc import Awaitable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from typing import Any
@@ -159,23 +159,14 @@ class TriageAgent(Agent):
         match event.type:
             case "deployment.started":
                 self.deploy_starts[p["deploy_id"]] = event.ts
+                if p.get("deployer") == "argocd":
+                    # Kubernetes rolling updates serve new pods before the rollout reports done.
+                    self._track_deploy(p, event.ts)
             case "deployment.finished":
-                self.deploys[p["service"]].append(
-                    Deployment(
-                        p["deploy_id"],
-                        p["service"],
-                        p["version"],
-                        p["previous_version"],
-                        self.deploy_starts.get(p["deploy_id"], event.ts),
-                        event.ts,
-                    )
-                )
+                self._track_deploy(p, event.ts)
             case "deployment.failed" if p.get("partial"):
                 # Some instances already run the new version, so errors from now on can be blamed on it.
-                self.deploys[p["service"]].append(
-                    Deployment(p["deploy_id"], p["service"], p["version"], p["previous_version"],
-                               self.deploy_starts.get(p["deploy_id"], event.ts), event.ts)
-                )
+                self._track_deploy(p, event.ts)
             case "deployment.rolled_back":
                 self.rolled_back.add(p["deploy_id"])
             case "log.error":
@@ -240,6 +231,9 @@ class TriageAgent(Agent):
             self._waited_at[key] = context["errors_since_deploy"]
             self.bus.tracer("wait", agent=self.name, event=event, rationale=decision.rationale, by=decision.by)
             return []
+        if decision.action == "rollback" and deploy and deploy.previous_version == "unknown":
+            decision = replace(decision, action="investigate",
+                               rationale=decision.rationale + " No previous release is known, so there is nothing to roll back to: fix forward.")
         outputs = [
             derive(
                 event,
@@ -277,6 +271,13 @@ class TriageAgent(Agent):
             )
         return outputs
 
+    def _track_deploy(self, p: dict[str, Any], ts: datetime) -> None:
+        history = self.deploys[p["service"]]
+        if history and history[-1].id == p["deploy_id"]:
+            return  # already tracked (e.g. from deployment.started)
+        history.append(Deployment(p["deploy_id"], p["service"], p["version"], p["previous_version"],
+                                  self.deploy_starts.get(p["deploy_id"], ts), ts))
+
     def _check_recovery(self, event: Event) -> list[Event]:
         """A deploy of exactly the version we suggested rolling back to resolves the incident."""
         p = event.payload
@@ -307,11 +308,15 @@ class TriageAgent(Agent):
         key = f"{p['service']}:{p['deploy_id']}"
         if key in self.decided:
             return []
-        if p.get("partial"):
+        if p.get("partial") and p.get("previous_version", "unknown") != "unknown":
             action, confidence = "rollback", 0.95
             rationale = (f"GitHub Actions deploy failed mid-rollout at {where}: {p.get('error')}. "
                          f"Production now runs mixed versions ({p.get('updated', '?')}/{p.get('total', '?')} instances on "
                          f"{p['version']}); roll back to {p['previous_version']} without waiting for errors.")
+        elif p.get("partial"):
+            action, confidence = "investigate", 0.8
+            rationale = (f"Deploy of {p['version']} failed mid-rollout at {where}: {p.get('error')}. "
+                         "There is no previous release to roll back to: fix forward.")
         else:
             action, confidence = "investigate", 0.9
             rationale = (f"GitHub Actions deploy failed before traffic switched, at {where}: {p.get('error')}. "

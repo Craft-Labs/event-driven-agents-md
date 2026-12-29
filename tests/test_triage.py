@@ -197,6 +197,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(actions, [], "symptoms of a reverted release must not open a new incident")
 
 
+    def test_first_release_failing_mid_rollout_has_nothing_to_roll_back_to(self):
+        system = self._run([
+            self._deploy_event("deployment.started", "10:00:00", previous_version="unknown"),
+            self._deploy_event("deployment.failed", "10:00:40", partial=True, previous_version="unknown"),
+        ])
+        view = project(system.store.events())
+        self.assertEqual(view["incidents"]["pay:d1"]["action"], "investigate")
+        self.assertEqual(view["sagas"], {})
+
     def test_deploying_the_suggested_rollback_resolves_the_incident(self):
         system = self._run([
             self._deploy_event("deployment.started", "10:00:00"),

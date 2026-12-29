@@ -56,6 +56,16 @@ class ClusterAdapterTests(unittest.TestCase):
         self.assertIn("CrashLoopBackOff", p["error"])
         self.assertEqual(a.from_argocd({"event": "deployed", "revision": "not-a-sha"}), [])
 
+    def test_unrelated_repo_commits_are_not_new_deploys(self):
+        a = self.adapter()
+        a._fake["3" * 40] = a._fake[self.REV1]  # a code commit to main: same release in the manifest
+        a.from_argocd({"event": "deployed", "revision": self.REV1})
+        self.assertEqual(a.from_argocd({"event": "sync-running", "revision": "3" * 40}), [])
+        self.assertEqual(a.from_argocd({"event": "deployed", "revision": "3" * 40}), [])
+        [d1] = self.adapter().from_argocd({"event": "health-degraded", "revision": self.REV1})
+        [d2] = self.adapter().from_argocd({"event": "health-degraded", "revision": self.REV1})
+        self.assertEqual(d1.payload["deploy_id"], d2.payload["deploy_id"])
+
     def test_alertmanager_firing_and_resolved(self):
         alert = {"status": "firing", "fingerprint": "f00d", "startsAt": "2026-12-29T10:00:00Z",
                  "labels": {"alertname": "OrdersHighErrorRate", "service": "orders-service", "severity": "critical"},

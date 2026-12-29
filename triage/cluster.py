@@ -142,7 +142,13 @@ class ClusterAdapter:
         if kind not in ("sync-running", "deployed", "sync-failed", "health-degraded") or not SHA_RE.match(revision):
             return []
         info = self.release_at(revision)
-        deploy_id = f"argo-{revision[:12]}"
+        if not info["sha"]:
+            return []  # bootstrap manifest: nothing has been released yet
+        # A deploy is a *release*, not a git commit: unrelated commits to main also make Argo CD sync.
+        if kind in ("sync-running", "deployed") and self.deployed and self.deployed["label"] == info["label"]:
+            return []
+        release_key = re.sub(r"[^a-z0-9]+", "-", info["label"].lower())
+        deploy_id = f"argo-{release_key}"
         known = self.deploys.get(deploy_id)
         previous = known["previous"] if known else self._previous_release(revision, info)
         self.deploys[deploy_id] = {
@@ -159,7 +165,7 @@ class ClusterAdapter:
             "workflow": RELEASE_WORKFLOW, "run_url": info["run_url"], "deployer": "argocd",
         }
         now = datetime.now(timezone.utc)
-        eid = f"argo-{kind}-{revision[:12]}"  # Argo may re-send: same id, stored once
+        eid = f"argo-{kind}-{release_key}"  # Argo re-sends on every repo commit: same release, stored once
         if kind == "sync-running":
             return [Event(eid, "deployment.started", now, "argocd", common)]
         if kind == "deployed":
