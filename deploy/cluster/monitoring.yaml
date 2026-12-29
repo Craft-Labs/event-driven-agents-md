@@ -1,0 +1,221 @@
+# Observability for the local cluster: Prometheus (scrape + alert rules), Alertmanager and Fluent Bit.
+# Applied by `python -m triage.cluster up`, which replaces __AGENT_URL__ / __AGENT_HOST__ / __AGENT_PORT__.
+# Every webhook to the triage agents carries a bearer token from the `triage-token` Secret.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus, namespace: monitoring}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: triage-prometheus}
+rules:
+  - apiGroups: [""]
+    resources: [pods, endpoints, services]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: triage-prometheus}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: triage-prometheus}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: monitoring}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: prometheus-config, namespace: monitoring}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+      evaluation_interval: 5s
+    alerting:
+      alertmanagers:
+        - static_configs: [{targets: ["alertmanager:9093"]}]
+    rule_files: [/etc/prometheus/rules.yml]
+    scrape_configs:
+      - job_name: orders-service
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: {names: [orders]}
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+  rules.yml: |
+    groups:
+      - name: orders-service
+        rules:
+          - alert: OrdersHighErrorRate
+            expr: |
+              sum(rate(orders_http_requests_total{code="500"}[1m]))
+                / sum(rate(orders_http_requests_total[1m])) > 0.05
+            for: 20s
+            labels: {severity: critical, service: orders-service}
+            annotations:
+              summary: orders-service 5xx rate above 5%
+              description: "{{ $value | humanizePercentage }} of orders are failing"
+          - alert: OrdersServiceDown
+            expr: absent(up{job="orders-service"} == 1)
+            for: 30s
+            labels: {severity: critical, service: orders-service}
+            annotations:
+              summary: orders-service has no healthy pods
+              description: Prometheus cannot scrape any orders-service pod
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: monitoring, labels: {app: prometheus}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata: {labels: {app: prometheus}}
+    spec:
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: quay.io/prometheus/prometheus:v2.55.1
+          args: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.retention.time=6h, --web.enable-lifecycle]
+          ports: [{containerPort: 9090, name: http}]
+          volumeMounts: [{name: config, mountPath: /etc/prometheus}]
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes: [{name: config, configMap: {name: prometheus-config}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  selector: {app: prometheus}
+  ports: [{port: 9090, targetPort: http, name: http}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: alertmanager-config, namespace: monitoring}
+data:
+  alertmanager.yml: |
+    route:
+      receiver: triage
+      group_by: [alertname, service]
+      group_wait: 5s
+      group_interval: 30s
+      repeat_interval: 5m
+    receivers:
+      - name: triage
+        webhook_configs:
+          - url: __AGENT_URL__/webhook/alertmanager
+            send_resolved: true
+            http_config:
+              authorization: {type: Bearer, credentials_file: /etc/triage/token}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: alertmanager, namespace: monitoring, labels: {app: alertmanager}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: alertmanager}}
+  template:
+    metadata: {labels: {app: alertmanager}}
+    spec:
+      containers:
+        - name: alertmanager
+          image: quay.io/prometheus/alertmanager:v0.27.0
+          args: [--config.file=/etc/alertmanager/alertmanager.yml]
+          ports: [{containerPort: 9093, name: http}]
+          volumeMounts:
+            - {name: config, mountPath: /etc/alertmanager}
+            - {name: token, mountPath: /etc/triage, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+      volumes:
+        - {name: config, configMap: {name: alertmanager-config}}
+        - {name: token, secret: {secretName: triage-token}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: alertmanager, namespace: monitoring}
+spec:
+  selector: {app: alertmanager}
+  ports: [{port: 9093, targetPort: http, name: http}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: fluent-bit-config, namespace: monitoring}
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush         1
+        Log_Level     warn
+        Parsers_File  parsers.conf
+
+    [INPUT]
+        Name              tail
+        Path              /var/log/containers/orders-service-*_orders_orders-service-*.log
+        multiline.parser  docker, cri
+        Tag               orders.*
+        Refresh_Interval  2
+        Read_from_Head    Off
+
+    [FILTER]
+        Name          parser
+        Match         orders.*
+        Key_Name      log
+        Parser        json
+        Reserve_Data  On
+
+    [FILTER]
+        Name    grep
+        Match   orders.*
+        Regex   level ^error$
+
+    [OUTPUT]
+        Name         http
+        Match        orders.*
+        Host         __AGENT_HOST__
+        Port         __AGENT_PORT__
+        URI          /webhook/logs
+        Format       json
+        Header       Authorization Bearer ${TRIAGE_TOKEN}
+        Retry_Limit  2
+  parsers.conf: |
+    [PARSER]
+        Name    json
+        Format  json
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: fluent-bit, namespace: monitoring, labels: {app: fluent-bit}}
+spec:
+  selector: {matchLabels: {app: fluent-bit}}
+  template:
+    metadata: {labels: {app: fluent-bit}}
+    spec:
+      containers:
+        - name: fluent-bit
+          image: fluent/fluent-bit:3.2
+          env:
+            - name: TRIAGE_TOKEN
+              valueFrom: {secretKeyRef: {name: triage-token, key: token}}
+          volumeMounts:
+            - {name: config, mountPath: /fluent-bit/etc}
+            - {name: varlog, mountPath: /var/log, readOnly: true}
+            - {name: dockercontainers, mountPath: /var/lib/docker/containers, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {cpu: 100m, memory: 96Mi}
+      volumes:
+        - {name: config, configMap: {name: fluent-bit-config}}
+        - {name: varlog, hostPath: {path: /var/log}}
+        - {name: dockercontainers, hostPath: {path: /var/lib/docker/containers}}

@@ -26,7 +26,7 @@ from .store import EventStore
 
 INPUT_TYPES = {
     "deployment.started", "deployment.finished", "deployment.failed", "deployment.rolled_back", "pipeline.failed",
-    "log.error", "alert.fired", "metric.threshold_breached",
+    "release.published", "log.error", "alert.fired", "alert.resolved", "metric.threshold_breached",
 }
 
 

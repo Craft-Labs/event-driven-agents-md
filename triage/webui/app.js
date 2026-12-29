@@ -429,6 +429,7 @@ const CHAOS_HINT = {
   "fail-mid-rollout": "3/10 pods updated, then the rollout dies: mixed versions, immediate rollback suggestion and a GitHub Issue.",
   "failed-health-check": "The health check fails and the pipeline rolls back by itself: the agent stands down.",
   "runtime-bug": "The pipeline is green, but the new code throws errors in production: the agent links the spike to the deploy and opens a GitHub Issue.",
+  crashloop: "The new pods crash on start. Kubernetes keeps the old pods serving, Argo CD reports Degraded: rollback suggestion and a GitHub Issue.",
 };
 let chaosSig = "";
 function setLink(sel, url, text) {
@@ -442,7 +443,7 @@ function renderLive(s) {
   $("#liveOn").classList.toggle("hidden", !g);
   $("#livePill").classList.toggle("hidden", !g);
   if (!g) return;
-  $("#livePill").textContent = "\uD83D\uDD34 LIVE \u00B7 " + g.repo;
+  $("#livePill").textContent = "\uD83D\uDD34 LIVE \u00B7 " + g.repo + (g.gitops ? " \u00B7 GitOps" : "");
   setLink("#liveRepo", g.url, g.repo);
   setLink("#liveActions", g.actions_url, "Actions \u2197");
   setLink("#liveIssues", g.issues_url, "Issues \u2197");
@@ -457,13 +458,24 @@ function renderLive(s) {
     $("#liveChaos").onchange();
   }
   const p = g.production;
-  const rows = [
-    ["Serving", p.stable || "nothing deployed yet"],
-    ["Canary", p.canary ? p.canary + " (" + Math.round(p.canary_share * 100) + "% of pods)" : "-"],
-    ["Chaos", p.chaos],
-    ["Requests", p.requests],
-    ["Errors", p.errors + (p.requests ? " (" + Math.round((100 * p.errors) / p.requests) + "%)" : "")],
-  ];
+  let rows;
+  if (g.gitops) {
+    const c = g.cluster || {};
+    const argo = c.argo || {};
+    rows = [
+      ["Argo CD", argo.sync ? argo.sync + " \u00B7 " + argo.health + " @ " + argo.revision : (c.error || "waiting for cluster…")],
+      ...(c.pods || []).map((pod) => [pod.name.replace(/^orders-service-/, "pod "),
+        pod.release + " \u00B7 " + (pod.ready ? "ready" : pod.state) + (pod.restarts ? " \u00B7 " + pod.restarts + " restarts" : "")]),
+    ];
+  } else {
+    rows = [
+      ["Serving", p.stable || "nothing deployed yet"],
+      ["Canary", p.canary ? p.canary + " (" + Math.round(p.canary_share * 100) + "% of pods)" : "-"],
+      ["Chaos", p.chaos],
+      ["Requests", p.requests],
+      ["Errors", p.errors + (p.requests ? " (" + Math.round((100 * p.errors) / p.requests) + "%)" : "")],
+    ];
+  }
   $("#liveProd").replaceChildren(...rows.flatMap(([k, v]) => [el("span", "k", k), el("span", null, v)]));
   const rb = $("#liveRollback");
   rb.disabled = !g.rollback_to;

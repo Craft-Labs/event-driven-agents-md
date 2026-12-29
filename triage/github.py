@@ -103,22 +103,29 @@ class GitHubClient:
                 return msg
         return ""
 
-    def successful_deploy_titles(self) -> list[str]:
-        data = self.request("GET", f"/actions/workflows/{WORKFLOW_FILE}/runs?status=success&per_page=20")
+    def successful_deploy_titles(self, workflow_file: str = WORKFLOW_FILE) -> list[str]:
+        data = self.request("GET", f"/actions/workflows/{workflow_file}/runs?status=success&per_page=20")
         return [r.get("display_title", "") for r in data.get("workflow_runs", [])]
 
-    def dispatch(self, chaos: str, sha: str = "", ref: str = "main") -> None:
-        self.request("POST", f"/actions/workflows/{WORKFLOW_FILE}/dispatches",
+    def dispatch(self, chaos: str, sha: str = "", ref: str = "main", workflow_file: str = WORKFLOW_FILE) -> None:
+        self.request("POST", f"/actions/workflows/{workflow_file}/dispatches",
                      {"ref": ref, "inputs": {"chaos": chaos, "sha": sha}})
 
 
 class GitHubAdapter:
     """Translates GitHub webhook payloads into domain events. Also remembers which commit
-    is deployed, so incidents can name the exact commit to roll back to."""
+    is deployed, so incidents can name the exact commit to roll back to.
 
-    def __init__(self, client: GitHubClient, service: str = SERVICE) -> None:
+    In GitOps mode GitHub Actions only *publishes* releases (Argo CD deploys them), so the
+    release job becomes `release.published` instead of deployment.* events."""
+
+    def __init__(self, client: GitHubClient, service: str = SERVICE, gitops: bool = False) -> None:
         self.client = client
         self.service = service
+        self.gitops = gitops
+        self.workflow_name = "Release orders-service" if gitops else WORKFLOW_NAME
+        self.workflow_file = "release.yml" if gitops else WORKFLOW_FILE
+        self.deploy_job = "release" if gitops else DEPLOY_JOB
         self.deployed: tuple[str, str] | None = None  # (commit, chaos) currently serving
         self.deploys: dict[str, dict[str, Any]] = {}  # deploy_id -> run_url, sha, previous_sha, previous_chaos, chaos
         self._runs: dict[int, dict[str, str]] = {}
@@ -159,7 +166,7 @@ class GitHubAdapter:
         if self.deployed and self.deployed != (sha, chaos):
             return self.deployed
         try:
-            for title in self.client.successful_deploy_titles():
+            for title in self.client.successful_deploy_titles(self.workflow_file):
                 found = self._parse_title(title, "")
                 if found["sha"] and (found["sha"], found["chaos"]) != (sha, chaos):
                     return found["sha"], found["chaos"]
@@ -174,7 +181,7 @@ class GitHubAdapter:
         action = payload.get("action")
         # GitHub puts the run-name here ("Deploy orders-service · chaos=… · sha=…"), not the bare workflow name.
         run_name = job.get("workflow_name") or ""
-        if not run_name.startswith(WORKFLOW_NAME) or job.get("name") not in (TEST_JOB, DEPLOY_JOB):
+        if not run_name.startswith(self.workflow_name) or job.get("name") not in (TEST_JOB, self.deploy_job):
             return []
         if action not in ("in_progress", "completed"):
             return []
@@ -196,7 +203,7 @@ class GitHubAdapter:
             "version": self.label(sha, chaos),
             "previous_version": self.label(previous_sha, previous_chaos) if previous_sha else "unknown",
             "sha": sha, "previous_sha": previous_sha, "previous_chaos": previous_chaos, "chaos": chaos,
-            "workflow": WORKFLOW_FILE, "run_id": run_id, "run_url": job.get("html_url", ""),
+            "workflow": self.workflow_file, "run_id": run_id, "run_url": job.get("html_url", ""),
         }
 
         def event(i: int, type: str, ts: datetime, **extra: Any) -> Event:
@@ -210,6 +217,17 @@ class GitHubAdapter:
                 error = self.client.failure_message(job["id"]) or f"step '{failed_step}' failed"
                 return [event(0, "pipeline.failed", _ts(job.get("completed_at")), stage="tests", job=TEST_JOB,
                               step=failed_step or "Unit tests", error=error)]
+            return []
+
+        if self.gitops:
+            if action != "completed":
+                return []
+            ended = _ts(job.get("completed_at"))
+            if job.get("conclusion") == "success":
+                return [event(0, "release.published", ended)]
+            if job.get("conclusion") == "failure":
+                error = self.client.failure_message(job["id"]) or f"step '{failed_step}' failed"
+                return [event(0, "pipeline.failed", ended, stage="release", job=self.deploy_job, step=failed_step, error=error)]
             return []
 
         if action == "in_progress":
@@ -242,7 +260,7 @@ class GitHubIssues:
         "needs-human": ("b60205", "Automation could not finish: a person must act"),
     }
 
-    def __init__(self, client: GitHubClient, adapter: GitHubAdapter | None = None) -> None:
+    def __init__(self, client: GitHubClient, adapter: Any = None) -> None:
         self.client = client
         self.adapter = adapter
         self.tickets: dict[str, Ticket] = {}
@@ -275,7 +293,7 @@ class GitHubIssues:
             lines += ["", f"- **Pipeline run:** {deploy['run_url']}", f"- **Deployed commit:** `{deploy['sha']}`"]
             if deploy.get("previous_sha"):
                 chaos = deploy.get("previous_chaos", "none")
-                cmd = f"gh workflow run {WORKFLOW_FILE} -R {self.client.repo} -f sha={deploy['previous_sha']}"
+                cmd = f"gh workflow run {getattr(self.adapter, 'workflow_file', WORKFLOW_FILE)} -R {self.client.repo} -f sha={deploy['previous_sha']}"
                 if chaos != "none":
                     cmd += f" -f chaos={chaos}"
                 lines += [
@@ -358,7 +376,7 @@ class RoutingTickets:
         self.fake.down = self.github.down = value
 
     def _real(self, meta: dict[str, Any] | None) -> bool:
-        return bool(meta and str(meta.get("deploy_id", "")).startswith("gh-run-"))
+        return bool(meta and str(meta.get("deploy_id", "")).startswith(("gh-run-", "argo-")))
 
     def create(self, idempotency_key: str, title: str, body: str, meta: dict[str, Any] | None = None) -> Ticket:
         target = self.github if self._real(meta) else self.fake

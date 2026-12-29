@@ -1,0 +1,88 @@
+# GitOps release of orders-service: test, build the image, push it to GHCR and commit the new
+# release to deploy/apps/orders-service. Argo CD (running in the local cluster) pulls the commit
+# and deploys it: GitHub never needs network access to the cluster, and no self-hosted runner.
+name: Release orders-service
+run-name: "Release orders-service · chaos=${{ inputs.chaos || 'none' }} · sha=${{ inputs.sha || github.sha }}"
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
+    inputs:
+      chaos:
+        description: What should go wrong?
+        type: choice
+        default: none
+        options: [none, fail-tests, runtime-bug, crashloop]
+      sha:
+        description: App commit to release (empty = latest main). Used to roll back.
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # commit the release to deploy/
+  packages: write   # push the image to GHCR
+
+concurrency:
+  group: release-orders-service
+  cancel-in-progress: false
+
+env:
+  CHAOS: ${{ inputs.chaos || 'none' }}
+  IMAGE: ghcr.io/craft-labs/event-driven-agents-md/orders-service
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: |
+          if [ "$CHAOS" = "fail-tests" ]; then
+            echo "::error title=Unit tests::3 failed, 41 passed: test_vat_rounding, test_refunds, test_gbp_shipping (chaos=fail-tests)"
+            exit 1
+          fi
+          python -m unittest discover -s app/tests -t app -v
+
+  release:
+    name: release
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Resolve commit
+        id: commit
+        run: |
+          sha=$(git rev-parse --verify "${{ inputs.sha || github.sha }}^{commit}")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git worktree add /tmp/src "$sha"
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push image
+        run: |
+          docker build /tmp/src/app -t "$IMAGE:${{ steps.commit.outputs.sha }}" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
+          docker push "$IMAGE:${{ steps.commit.outputs.sha }}"
+      - name: Publish release (GitOps commit)
+        run: |
+          python deploy/release.py --sha "${{ steps.commit.outputs.sha }}" --chaos "$CHAOS" \
+            --image "$IMAGE:${{ steps.commit.outputs.sha }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "release: orders-service ${{ steps.commit.outputs.sha }} (chaos=$CHAOS)" || { echo "nothing to release"; exit 0; }
+          for i in 1 2 3; do git push origin HEAD:main && break; git pull --rebase origin main; done

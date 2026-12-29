@@ -27,7 +27,7 @@ class FakeClient:
     def failure_message(self, job_id):
         return self.annotation
 
-    def successful_deploy_titles(self):
+    def successful_deploy_titles(self, workflow_file="deploy.yml"):
         return [f"Deploy orders-service · chaos=none · sha={SHA_OLD}"]
 
     def request(self, method, path, body=None):

@@ -1,13 +1,11 @@
 # Deploys the sample orders-service and lets you break it on purpose.
 # The triage agents receive this workflow's `workflow_job` webhooks (see README, "Live mode").
 # Step names below are part of the contract with triage/github.py: keep them in sync.
+# Simulated deploy (no cluster): `python -m triage.web --github ...`. For the real cluster use release.yml.
 name: Deploy orders-service
 run-name: "Deploy orders-service · chaos=${{ inputs.chaos || 'none' }} · sha=${{ inputs.sha || github.sha }}"
 
 on:
-  push:
-    branches: [main]
-    paths: ["app/**", ".github/workflows/deploy.yml"]
   workflow_dispatch:
     inputs:
       chaos:

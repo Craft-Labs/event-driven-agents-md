@@ -1,0 +1,84 @@
+# Argo CD config for the local GitOps loop. Applied by `python -m triage.cluster up` on top of the
+# upstream Argo CD install. Placeholders: __REPO_URL__, __AGENT_URL__.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  namespace: argocd
+  labels: {app.kubernetes.io/name: argocd-cm, app.kubernetes.io/part-of: argocd}
+data:
+  timeout.reconciliation: 20s # poll the repo often: GitHub can't reach a laptop to send push webhooks
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-notifications-cm
+  namespace: argocd
+  labels: {app.kubernetes.io/name: argocd-notifications-cm, app.kubernetes.io/part-of: argocd}
+data:
+  service.webhook.triage: |
+    url: __AGENT_URL__/webhook/argocd
+    headers:
+      - name: Authorization
+        value: Bearer $triage-token
+      - name: Content-Type
+        value: application/json
+  template.triage-sync-running: |
+    webhook:
+      triage:
+        method: POST
+        body: '{"event": "sync-running", "app": "{{.app.metadata.name}}", "revision": "{{.app.status.operationState.operation.sync.revision}}", "health": "{{.app.status.health.status}}"}'
+  template.triage-deployed: |
+    webhook:
+      triage:
+        method: POST
+        body: '{"event": "deployed", "app": "{{.app.metadata.name}}", "revision": "{{.app.status.sync.revision}}", "health": "{{.app.status.health.status}}"}'
+  template.triage-sync-failed: |
+    webhook:
+      triage:
+        method: POST
+        body: '{"event": "sync-failed", "app": "{{.app.metadata.name}}", "revision": "{{.app.status.operationState.operation.sync.revision}}", "health": "{{.app.status.health.status}}"}'
+  template.triage-health-degraded: |
+    webhook:
+      triage:
+        method: POST
+        body: '{"event": "health-degraded", "app": "{{.app.metadata.name}}", "revision": "{{.app.status.sync.revision}}", "health": "{{.app.status.health.status}}"}'
+  trigger.triage-on-sync-running: |
+    - when: app.status.operationState != nil and app.status.operationState.phase in ['Running']
+      oncePer: app.status.operationState.operation.sync.revision
+      send: [triage-sync-running]
+  trigger.triage-on-deployed: |
+    - when: app.status.operationState != nil and app.status.operationState.phase in ['Succeeded'] and app.status.health.status == 'Healthy'
+      oncePer: app.status.sync.revision
+      send: [triage-deployed]
+  trigger.triage-on-sync-failed: |
+    - when: app.status.operationState != nil and app.status.operationState.phase in ['Error', 'Failed']
+      oncePer: app.status.operationState.operation.sync.revision
+      send: [triage-sync-failed]
+  trigger.triage-on-health-degraded: |
+    - when: app.status.health.status == 'Degraded'
+      oncePer: app.status.sync.revision
+      send: [triage-health-degraded]
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-service
+  namespace: argocd
+  annotations:
+    notifications.argoproj.io/subscribe.triage-on-sync-running.triage: ""
+    notifications.argoproj.io/subscribe.triage-on-deployed.triage: ""
+    notifications.argoproj.io/subscribe.triage-on-sync-failed.triage: ""
+    notifications.argoproj.io/subscribe.triage-on-health-degraded.triage: ""
+spec:
+  project: default
+  source:
+    repoURL: __REPO_URL__
+    targetRevision: main
+    path: deploy/apps/orders-service
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: orders
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]

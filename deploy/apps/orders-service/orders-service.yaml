@@ -1,0 +1,87 @@
+# Desired state of orders-service, synced to the cluster by Argo CD.
+# The release workflow (.github/workflows/release.yml) rewrites ONLY the lines marked "# release:".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-service
+  labels: {app: orders-service}
+  annotations:
+    triage/release: "bootstrap" # release: label
+    triage/sha: "" # release: sha
+    triage/chaos: "none" # release: chaos
+    triage/run-url: "" # release: run-url
+spec:
+  replicas: 3
+  progressDeadlineSeconds: 60
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: orders-service}
+  template:
+    metadata:
+      labels: {app: orders-service}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        - name: orders-service
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:bootstrap # release: image
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8080, name: http}]
+          env:
+            - {name: RELEASE, value: "bootstrap"} # release: env-release
+            - {name: CHAOS, value: "none"} # release: env-chaos
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-service
+  labels: {app: orders-service}
+spec:
+  selector: {app: orders-service}
+  ports: [{port: 8080, targetPort: http, name: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-loadgen
+  labels: {app: orders-loadgen}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: orders-loadgen}
+  template:
+    metadata:
+      labels: {app: orders-loadgen}
+    spec:
+      containers:
+        - name: loadgen
+          image: ghcr.io/craft-labs/event-driven-agents-md/orders-service:bootstrap # release: image
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "orders_service.loadgen"]
+          env:
+            - {name: TARGET, value: "http://orders-service:8080/orders"}
+            - {name: RPS, value: "5"}
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true

@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .agents import TriageAgent
+from .cluster import GITOPS_CHAOS, ClusterAdapter, cluster_token
 from .demo import INPUT_TYPES, describe
 from .events import Event
 from .externals import FakeTeams, FakeTicketSystem
@@ -92,17 +93,27 @@ class LiveGitHub:
     client: GitHubClient
     adapter: GitHubAdapter
     issues: GitHubIssues
-    production: ProductionSimulator
+    production: ProductionSimulator | None
+    cluster: ClusterAdapter | None = None
     secret: str = field(default_factory=lambda: secrets.token_hex(32))
+    cluster_token: str = ""
+    cluster_view: dict[str, Any] = field(default_factory=dict)
     forwarder: str = "not started"
     webhooks: int = 0
     proc: subprocess.Popen[str] | None = None
 
     @classmethod
-    def connect(cls, repo: str, repo_dir: Path) -> LiveGitHub:
+    def connect(cls, repo: str, repo_dir: Path, gitops: bool = False) -> LiveGitHub:
         client = GitHubClient(repo, gh_token())
-        adapter = GitHubAdapter(client)
+        adapter = GitHubAdapter(client, gitops=gitops)
+        if gitops:
+            cluster = ClusterAdapter(repo_dir)
+            return cls(repo, client, adapter, GitHubIssues(client, cluster), None, cluster, cluster_token=cluster_token())
         return cls(repo, client, adapter, GitHubIssues(client, adapter), ProductionSimulator(repo_dir))
+
+    @property
+    def deploys(self) -> dict[str, dict[str, Any]]:
+        return (self.cluster or self.adapter).deploys
 
     def run_forwarder(self, port: int, on_change: Callable[[], None]) -> None:
         """Relay real GitHub webhooks to this local server with `gh webhook forward` (no public URL needed)."""
@@ -135,7 +146,7 @@ class LiveGitHub:
 
     def rollback_target(self) -> tuple[str, str] | None:
         """Previous release (commit, chaos) of the latest deploy: what a human would redeploy to roll back."""
-        for deploy in reversed(list(self.adapter.deploys.values())):
+        for deploy in reversed(list(self.deploys.values())):
             if deploy.get("previous_sha"):
                 return deploy["previous_sha"], deploy.get("previous_chaos", "none")
         return None
@@ -145,11 +156,14 @@ class LiveGitHub:
         target = self.rollback_target()
         return {
             "repo": self.repo, "url": base, "actions_url": f"{base}/actions", "issues_url": f"{base}/issues",
-            "forwarder": self.forwarder, "webhooks": self.webhooks, "chaos_options": list(CHAOS_OPTIONS),
+            "forwarder": self.forwarder, "webhooks": self.webhooks,
+            "chaos_options": list(GITOPS_CHAOS if self.cluster else CHAOS_OPTIONS),
+            "gitops": self.cluster is not None,
             "rollback_to": target[0] if target else None,
             "rollback_chaos": target[1] if target else None,
             "rollback_to_short": GitHubAdapter.label(*target) if target else None,
-            "production": self.production.snapshot(),
+            "production": self.production.snapshot() if self.production else None,
+            "cluster": self.cluster_view or None,
         }
 
 
@@ -257,7 +271,20 @@ class Simulator:
             self.call(self._start_traffic())
 
     async def _start_traffic(self) -> None:
-        self._traffic = self.loop.create_task(self._traffic_loop(), name="production-traffic")
+        assert self.github is not None
+        loop = self._cluster_loop() if self.github.cluster else self._traffic_loop()
+        self._traffic = self.loop.create_task(loop, name="live-background")
+
+    async def _cluster_loop(self) -> None:
+        """GitOps mode: refresh the read-only cluster view for the UI (decisions only use events)."""
+        assert self.github is not None and self.github.cluster is not None
+        while True:
+            try:
+                self.github.cluster_view = await asyncio.to_thread(self.github.cluster.snapshot)
+            except Exception as exc:  # never let the background loop die
+                self.github.cluster_view = {"error": str(exc)[:200]}
+            self.push_state()
+            await asyncio.sleep(3)
 
     async def _traffic_loop(self) -> None:
         """Live mode: keep sending synthetic orders to whatever commit is deployed."""
@@ -281,10 +308,11 @@ class Simulator:
     async def ingest_github(self, events: list[Event]) -> None:
         assert self.github is not None
         if self.github.webhooks == 0:
-            self._notice("success", "Connected to GitHub", f"Receiving real workflow webhooks from {self.github.repo}.")
+            self._notice("success", "Connected", f"Receiving real events for {self.github.repo}.")
         self.github.webhooks += 1
         for e in events:
-            self.github.production.on_event(e)
+            if self.github.production:
+                self.github.production.on_event(e)
             await self.sys.bus.publish(e)
             await self.sys.bus.drain()
         self.push_state()
@@ -293,13 +321,14 @@ class Simulator:
         if self.github is None:
             raise Conflict("Live mode is off. Start with: python -m triage.web --github OWNER/REPO")
         chaos = str(body.get("chaos", "none"))
-        if chaos not in CHAOS_OPTIONS:
-            raise ValueError(f"chaos must be one of {', '.join(CHAOS_OPTIONS)}")
+        allowed = GITOPS_CHAOS if self.github.cluster else CHAOS_OPTIONS
+        if chaos not in allowed:
+            raise ValueError(f"chaos must be one of {', '.join(allowed)}")
         sha = str(body.get("sha") or "")
         if sha and not SHA_RE.match(sha):
             raise ValueError("sha must be a commit hash")
         try:
-            await asyncio.to_thread(self.github.client.dispatch, chaos, sha)
+            await asyncio.to_thread(self.github.client.dispatch, chaos, sha, "main", self.github.adapter.workflow_file)
         except OSError as exc:
             raise Conflict(f"GitHub refused the workflow dispatch: {exc}") from exc
         what = f"redeploy {sha[:7]} (rollback)" if sha else f"chaos={chaos}"
@@ -433,15 +462,26 @@ class Simulator:
         if kind == "publish":
             match t:
                 case "deployment.started":
-                    via = f"GitHub Actions {p['workflow']} run #{p['run_id']}. " if p.get("workflow") else ""
+                    if p.get("deployer") == "argocd":
+                        via = f"Argo CD pulled release commit {p['revision'][:7]} from git and is rolling it out (GitOps). "
+                    else:
+                        via = f"GitHub Actions {p['workflow']} run #{p['run_id']}. " if p.get("workflow") else ""
                     if p.get("chaos") not in (None, "none"):
                         via += f"Chaos requested: {p['chaos']}. "
                     item = ("\U0001F680", f"{svc}: deploying {p['version']}", f"{via}Replacing {p['previous_version']}.", "info")
                 case "deployment.failed":
                     scope = (f"mid-rollout: {p.get('updated')}/{p.get('total')} instances already on {p['version']}"
                              if p.get("partial") else "before traffic was switched")
-                    item = ("\U0001F6D1", f"GitHub Actions: deploy of {svc} {p['version']} FAILED {scope}",
-                            f"{p.get('workflow')} #{p.get('run_id')}, job {p.get('job')} \u203A {p.get('step')}: {p.get('error')}", "danger")
+                    who = "Argo CD" if p.get("deployer") == "argocd" else "GitHub Actions"
+                    where = (f"{p.get('job')} \u203A {p.get('step')}" if p.get("deployer") == "argocd"
+                             else f"{p.get('workflow')} #{p.get('run_id')}, job {p.get('job')} \u203A {p.get('step')}")
+                    item = ("\U0001F6D1", f"{who}: deploy of {svc} {p['version']} FAILED {scope}",
+                            f"{where}: {p.get('error')}", "danger")
+                case "release.published":
+                    item = ("\U0001F4E4", f"GitHub Actions published release {p['version']} of {svc}",
+                            "Tests passed, image pushed to GHCR, release committed to deploy/. Argo CD will pull it.", "info")
+                case "alert.resolved":
+                    item = ("\U0001F7E2", f"Prometheus alert resolved: {p['title']}", p.get("description", ""), "ok")
                 case "deployment.rolled_back":
                     item = ("\U0001F501", f"GitHub Actions rolled {svc} back to {p['previous_version']} by itself",
                             p.get("reason", ""), "warn")
@@ -454,8 +494,10 @@ class Simulator:
                 case "log.error":
                     return self._error_story(e, late)
                 case "alert.fired":
-                    item = ("\U0001F6A8", f"Monitoring alert {p['alert_id']}: {p['title']}",
-                            "An alert is a signal, not proof: the agent checks the error window before acting.", "warn")
+                    src = "Prometheus alert" if e.source == "alertmanager" else "Monitoring alert"
+                    item = ("\U0001F6A8", f"{src} {p['alert_id']}: {p['title']}",
+                            (p.get("description", "") + ". " if p.get("description") else "")
+                            + "An alert is a signal, not proof: the agent checks the error window before acting.", "warn")
                 case "metric.threshold_breached":
                     item = ("\U0001F4C8", f"{svc} error rate {p['value']:.0%} (limit {p['threshold']:.0%})", "", "warn")
                 case "triage.decision_made":
@@ -1123,6 +1165,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self) -> None:
+        if self.path in ("/webhook/argocd", "/webhook/alertmanager", "/webhook/logs"):
+            return self._cluster_webhook(self.path.rsplit("/", 1)[1])
         if not self._host_ok():
             return self._json(HTTPStatus.FORBIDDEN, {"error": "bad host"})
         if self.path == "/webhook/github":
@@ -1175,6 +1219,35 @@ class Handler(BaseHTTPRequestHandler):
         self.sim.call(self.sim.ingest_github(events))
         self._json(HTTPStatus.ACCEPTED, {"events": [e.type for e in events]})
 
+    def _cluster_webhook(self, source: str) -> None:
+        """Argo CD, Alertmanager and Fluent Bit call in from the cluster via host.docker.internal."""
+        gh = self.sim.github
+        if gh is None or gh.cluster is None:
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "gitops mode is off"})
+        host = self.headers.get("Host", "").split(":")[0]
+        if host not in ("host.docker.internal", "127.0.0.1", "localhost"):
+            return self._json(HTTPStatus.FORBIDDEN, {"error": "bad host"})
+        auth = self.headers.get("Authorization", "")
+        if not secrets.compare_digest(auth.encode(), f"Bearer {gh.cluster_token}".encode()):
+            return self._json(HTTPStatus.UNAUTHORIZED, {"error": "bad token"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_WEBHOOK_BODY:
+            return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body too large"})
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if source == "argocd":
+                events = gh.cluster.from_argocd(payload)
+            elif source == "alertmanager":
+                events = gh.cluster.from_alertmanager(payload)
+            else:
+                events = gh.cluster.from_logs(payload if isinstance(payload, list) else [payload])
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            return self._json(HTTPStatus.BAD_REQUEST, {"error": f"unexpected payload: {exc}"})
+        if source != "logs":
+            print(f"[{source}] {payload.get('event') or payload.get('status', '')} -> {[e.type for e in events] or 'ignored'}")
+        self.sim.call(self.sim.ingest_github(events))
+        self._json(HTTPStatus.ACCEPTED, {"events": len(events)})
+
     def _stream(self) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
@@ -1215,12 +1288,16 @@ def main(argv: list[str] | None = None) -> None:
                     help="start with a local Ollama model as the triage reasoner (default: first installed model)")
     ap.add_argument("--github", metavar="OWNER/REPO", default=None,
                     help="live mode: receive this repo's GitHub Actions webhooks and open real GitHub Issues")
+    ap.add_argument("--gitops", action="store_true",
+                    help="with --github: deploys come from Argo CD in the local cluster (see `python -m triage.cluster up`)")
     args = ap.parse_args(argv)
+    if args.gitops and not args.github:
+        ap.error("--gitops needs --github OWNER/REPO")
 
     live = None
     if args.github:
         try:
-            live = LiveGitHub.connect(args.github, Path(__file__).resolve().parents[1])
+            live = LiveGitHub.connect(args.github, Path(__file__).resolve().parents[1], gitops=args.gitops)
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             sys.exit(f"Live mode needs the GitHub CLI logged in (`gh auth login`): {exc}")
 
