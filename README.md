@@ -125,6 +125,46 @@ A typical live demo takes about 3 minutes:
 2. Production starts failing. The agent links the spike to the deploy and opens **GitHub Issue #N**.
 3. Press **Roll back** and watch it redeploy. The agent sees the healthy release and **closes the issue** itself.
 
+## GitOps mode: local Kubernetes, Argo CD and Prometheus
+
+The most realistic setup. GitHub Actions only *publishes* releases; a local cluster pulls and runs them, and the agents read real monitoring signals. No self-hosted runner is needed, because GitHub never has to reach the cluster.
+
+```mermaid
+flowchart LR
+  PR[Pull request] -->|merge| GHA[GitHub Actions<br/>test, build, push to GHCR]
+  GHA -->|release commit to deploy/| GIT[(main)]
+  GIT -->|poll| ARGO[Argo CD]
+  ARGO -->|rolling update| APP[orders-service pods]
+  APP --> PROM[Prometheus] --> ALERT[Alertmanager]
+  APP --> FB[Fluent Bit]
+  ARGO -->|webhook| AG[Triage agents]
+  ALERT -->|webhook| AG
+  FB -->|error logs| AG
+  GHA -->|workflow_job| AG
+  AG -->|open / close / reopen| ISS[GitHub Issues]
+```
+
+Requirements: Docker Desktop with Kubernetes enabled, `kubectl`, `gh` (with the `cli/gh-webhook` extension).
+
+```powershell
+python -m triage.cluster up                                # Argo CD, Prometheus, Alertmanager, Fluent Bit, the app
+python -m triage.cluster registry-login --user <github-user> # only if the GHCR image is private
+python -m triage.web --port 8765 --github Craft-Labs/event-driven-agents-md --gitops
+```
+
+The cluster calls the agents at `host.docker.internal:8765` with a bearer token stored in `var/cluster-token`. Behind a TLS-inspecting proxy, `up` also installs the corporate root CA in Argo CD so it can clone from GitHub.
+
+| What happens | Signal | What the agents do |
+|---|---|---|
+| A merged PR breaks production (tests stay green) | Argo CD `deployed`, then error logs and `OrdersHighErrorRate` | Link the spike to the release, open an Issue naming the PR and the changed files, suggest a rollback |
+| Pods never become ready (`crashloop`) | Argo CD `health-degraded` | Suggest a rollback right away: old pods still serve (`maxUnavailable: 0`) |
+| A rollback is deployed | Argo CD `deployed` with the suggested release | Resolve the incident and close the Issue |
+| A fix is merged instead (fix forward) | A new release, then Alertmanager `resolved` | Resolve only once monitoring confirms the fix |
+| Errors continue after the recovery | Error logs > 30 s after the recovery went live | Reopen the Issue with `needs-human`: the release was not the cause |
+| GitHub API hiccups (502) | Ticket creation fails | Retry (idempotent), then compensate the saga |
+
+A deploy is identified by its **release commit** (the commit that wrote the manifest), not by the git revision: unrelated commits to `main` don't look like deploys, and redeploying an old release is a new deploy.
+
 ## Architecture
 
 ```mermaid
