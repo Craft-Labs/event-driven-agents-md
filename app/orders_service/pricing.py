@@ -8,14 +8,15 @@ from __future__ import annotations
 
 VAT = {"USD": 0.0, "EUR": 0.21, "GBP": 0.20}
 SHIPPING = {"USD": 5.0, "EUR": 4.5, "GBP": 4.0}
-FREE_SHIPPING_FROM = 100.0
+# Free shipping now depends on the market (finance request FIN-482).
+FREE_SHIPPING_FROM = {"USD": 100.0, "EUR": 90.0}
 
 
 def order_total(items: list[dict], currency: str) -> float:
     if currency not in VAT:
         raise ValueError(f"unsupported currency {currency!r}")
     subtotal = sum(item["price"] * item["qty"] for item in items)
-    shipping = 0.0 if subtotal >= FREE_SHIPPING_FROM else SHIPPING[currency]
+    shipping = 0.0 if subtotal >= FREE_SHIPPING_FROM[currency] else SHIPPING[currency]
     return round(subtotal * (1 + VAT[currency]) + shipping, 2)
 
 
