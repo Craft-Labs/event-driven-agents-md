@@ -197,6 +197,21 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(actions, [], "symptoms of a reverted release must not open a new incident")
 
 
+    def test_deploying_the_suggested_rollback_resolves_the_incident(self):
+        system = self._run([
+            self._deploy_event("deployment.started", "10:00:00"),
+            self._deploy_event("deployment.failed", "10:00:40", partial=True, updated=3, total=10),
+            Event("rb-start", "deployment.started", at("10:03:00"), "github-actions",
+                  {"service": "pay", "deploy_id": "d2", "version": "v1", "previous_version": "v2"}),
+            Event("rb-done", "deployment.finished", at("10:03:30"), "github-actions",
+                  {"service": "pay", "deploy_id": "d2", "version": "v1", "previous_version": "v2"}),
+        ])
+        view = project(system.store.events())
+        self.assertEqual(view["sagas"]["pay:d1"]["status"], "resolved")
+        self.assertEqual([t.status for t in system.externals.tickets.tickets.values()], ["closed"])
+        self.assertIn("resolved", view["incidents"]["pay:d1"])
+
+
 class _StubLLM(OllamaReasoner):
     def __init__(self, reply: str) -> None:
         super().__init__(model="stub")

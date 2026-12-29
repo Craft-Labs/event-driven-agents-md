@@ -43,9 +43,9 @@ class FakeClient:
         return {}
 
 
-def job(name, action, conclusion=None, steps=()):
+def job(name, action, conclusion=None, steps=(), run_name="Deploy orders-service"):
     return {"action": action, "workflow_job": {
-        "id": 99, "run_id": 7, "run_attempt": 1, "name": name, "workflow_name": "Deploy orders-service",
+        "id": 99, "run_id": 7, "run_attempt": 1, "name": name, "workflow_name": run_name,
         "head_sha": SHA_NEW, "html_url": "https://github.com/acme/shop/actions/runs/7/job/99",
         "conclusion": conclusion, "started_at": "2026-12-29T10:00:00Z", "completed_at": "2026-12-29T10:01:00Z",
         "steps": [{"name": n, "conclusion": c} for n, c in steps],
@@ -100,6 +100,19 @@ class AdapterTests(unittest.TestCase):
         client = FakeClient(title=f"Deploy orders-service · chaos=none · sha={SHA_OLD}")
         [e] = GitHubAdapter(client).translate("workflow_job", "d-0000000003", job("deploy", "in_progress"))
         self.assertEqual(e.payload["sha"], SHA_OLD)
+
+    def test_run_name_in_the_payload_is_used_directly(self):
+        payload = job("deploy", "in_progress", run_name=f"Deploy orders-service · chaos=runtime-bug · sha={SHA_NEW}")
+        [e] = GitHubAdapter(FakeClient(title="unused")).translate("workflow_job", "d-0000000005", payload)
+        self.assertEqual((e.payload["chaos"], e.payload["version"]), ("runtime-bug", SHA_NEW[:7] + "+runtime-bug"))
+
+    def test_same_commit_redeployed_with_chaos_rolls_back_to_the_healthy_release(self):
+        adapter = GitHubAdapter(FakeClient(title=f"Deploy orders-service · chaos=none · sha={SHA_NEW}"))
+        adapter.translate("workflow_job", "d-0000000006", job("deploy", "completed", "success"))
+        payload = job("deploy", "in_progress", run_name=f"Deploy orders-service · chaos=runtime-bug · sha={SHA_NEW}")
+        payload["workflow_job"]["run_id"] = 8
+        [e] = adapter.translate("workflow_job", "d-0000000007", payload)
+        self.assertEqual((e.payload["previous_sha"], e.payload["previous_chaos"]), (SHA_NEW, "none"))
 
 
 class IssuesTests(unittest.TestCase):

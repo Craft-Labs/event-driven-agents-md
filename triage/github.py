@@ -119,10 +119,14 @@ class GitHubAdapter:
     def __init__(self, client: GitHubClient, service: str = SERVICE) -> None:
         self.client = client
         self.service = service
-        self.deployed_sha: str | None = None
-        self.deploys: dict[str, dict[str, Any]] = {}  # deploy_id -> run_url, sha, previous_sha, chaos
+        self.deployed: tuple[str, str] | None = None  # (commit, chaos) currently serving
+        self.deploys: dict[str, dict[str, Any]] = {}  # deploy_id -> run_url, sha, previous_sha, previous_chaos, chaos
         self._runs: dict[int, dict[str, str]] = {}
         self._lock = threading.Lock()
+
+    @property
+    def deployed_sha(self) -> str | None:
+        return self.deployed[0] if self.deployed else None
 
     def run_info(self, run_id: int, head_sha: str) -> dict[str, str]:
         with self._lock:
@@ -144,14 +148,21 @@ class GitHubAdapter:
         sha = re.search(r"sha=([0-9a-f]{7,40})", title)
         return {"chaos": chaos.group(1) if chaos else "none", "sha": sha.group(1) if sha else head_sha}
 
-    def _previous_sha(self, sha: str) -> str | None:
-        if self.deployed_sha and self.deployed_sha != sha:
-            return self.deployed_sha
+    @staticmethod
+    def label(sha: str, chaos: str) -> str:
+        """Release label: the commit, plus the chaos flag when one was injected."""
+        return sha[:7] if chaos == "none" else f"{sha[:7]}+{chaos}"
+
+    def _previous(self, sha: str, chaos: str) -> tuple[str, str] | None:
+        """The release that served before this one: a (commit, chaos) pair, so redeploying
+        the same commit with chaos still has something healthy to roll back to."""
+        if self.deployed and self.deployed != (sha, chaos):
+            return self.deployed
         try:
             for title in self.client.successful_deploy_titles():
-                found = self._parse_title(title, "")["sha"]
-                if found and found != sha:
-                    return found
+                found = self._parse_title(title, "")
+                if found["sha"] and (found["sha"], found["chaos"]) != (sha, chaos):
+                    return found["sha"], found["chaos"]
         except (OSError, ValueError) as exc:
             log.warning("could not list previous deploys: %s", exc)
         return None
@@ -161,22 +172,30 @@ class GitHubAdapter:
             return []
         job = payload.get("workflow_job") or {}
         action = payload.get("action")
-        if job.get("workflow_name") != WORKFLOW_NAME or job.get("name") not in (TEST_JOB, DEPLOY_JOB):
+        # GitHub puts the run-name here ("Deploy orders-service · chaos=… · sha=…"), not the bare workflow name.
+        run_name = job.get("workflow_name") or ""
+        if not run_name.startswith(WORKFLOW_NAME) or job.get("name") not in (TEST_JOB, DEPLOY_JOB):
             return []
         if action not in ("in_progress", "completed"):
             return []
 
         run_id = int(job["run_id"])
-        info = self.run_info(run_id, job.get("head_sha", ""))
-        sha = info["sha"]
+        if "chaos=" in run_name:
+            info = self._parse_title(run_name, job.get("head_sha", ""))
+        else:
+            info = self.run_info(run_id, job.get("head_sha", ""))
+        sha, chaos = info["sha"], info["chaos"]
         deploy_id = f"gh-run-{run_id}-{job.get('run_attempt', 1)}"
         known = self.deploys.get(deploy_id)
-        previous_sha = known["previous_sha"] if known else self._previous_sha(sha)
-        self.deploys[deploy_id] = {"run_url": job.get("html_url", ""), "sha": sha, "previous_sha": previous_sha, "chaos": info["chaos"]}
+        previous = (known["previous_sha"], known["previous_chaos"]) if known and known["previous_sha"] else self._previous(sha, chaos)
+        previous_sha, previous_chaos = previous if previous else (None, "none")
+        self.deploys[deploy_id] = {"run_url": job.get("html_url", ""), "sha": sha, "chaos": chaos,
+                                   "previous_sha": previous_sha, "previous_chaos": previous_chaos}
         common = {
             "service": self.service, "deploy_id": deploy_id,
-            "version": sha[:7], "previous_version": previous_sha[:7] if previous_sha else "unknown",
-            "sha": sha, "previous_sha": previous_sha, "chaos": info["chaos"],
+            "version": self.label(sha, chaos),
+            "previous_version": self.label(previous_sha, previous_chaos) if previous_sha else "unknown",
+            "sha": sha, "previous_sha": previous_sha, "previous_chaos": previous_chaos, "chaos": chaos,
             "workflow": WORKFLOW_FILE, "run_id": run_id, "run_url": job.get("html_url", ""),
         }
 
@@ -198,7 +217,7 @@ class GitHubAdapter:
         conclusion = job.get("conclusion")
         ended = _ts(job.get("completed_at"))
         if conclusion == "success":
-            self.deployed_sha = sha
+            self.deployed = (sha, chaos)
             return [event(0, "deployment.finished", ended)]
         if conclusion != "failure":
             return []  # cancelled / skipped: nothing reached production
@@ -255,10 +274,14 @@ class GitHubIssues:
         if deploy:
             lines += ["", f"- **Pipeline run:** {deploy['run_url']}", f"- **Deployed commit:** `{deploy['sha']}`"]
             if deploy.get("previous_sha"):
+                chaos = deploy.get("previous_chaos", "none")
+                cmd = f"gh workflow run {WORKFLOW_FILE} -R {self.client.repo} -f sha={deploy['previous_sha']}"
+                if chaos != "none":
+                    cmd += f" -f chaos={chaos}"
                 lines += [
                     "", "### Suggested rollback",
                     "Redeploy the previous release (the agent only suggests; a human decides):", "",
-                    "```sh", f"gh workflow run {WORKFLOW_FILE} -R {self.client.repo} -f sha={deploy['previous_sha']}", "```",
+                    "```sh", cmd, "```",
                 ]
         return "\n".join(lines)
 
@@ -297,6 +320,19 @@ class GitHubIssues:
             ticket.notes.append(reason)
         return ticket
 
+    def close(self, ticket_id: str, reason: str) -> Ticket:
+        ticket = self.tickets[ticket_id]
+        if ticket.status != "closed":
+            number = int(ticket_id.lstrip("#"))
+            try:
+                self.client.request("POST", f"/issues/{number}/comments", {"body": f"\u2705 {_defang(reason)}"})
+                self.client.request("PATCH", f"/issues/{number}", {"state": "closed", "state_reason": "completed"})
+            except (OSError, ValueError) as exc:
+                log.warning("could not close issue %s on GitHub: %s", ticket_id, exc)
+            ticket.status = "closed"
+            ticket.notes.append(reason)
+        return ticket
+
 
 class RoutingTickets:
     """Real GitHub deploys -> GitHub Issues; simulated scenarios -> the fake ticket system."""
@@ -330,3 +366,6 @@ class RoutingTickets:
 
     def flag(self, ticket_id: str, reason: str) -> Ticket:
         return (self.github if ticket_id.startswith("#") else self.fake).flag(ticket_id, reason)
+
+    def close(self, ticket_id: str, reason: str) -> Ticket:
+        return (self.github if ticket_id.startswith("#") else self.fake).close(ticket_id, reason)

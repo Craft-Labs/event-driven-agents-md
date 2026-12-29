@@ -46,6 +46,13 @@ class FakeTicketSystem:
             ticket.notes.append(reason)
         return ticket
 
+    def close(self, ticket_id: str, reason: str) -> Ticket:
+        ticket = self.tickets[ticket_id]
+        if ticket.status != "closed":
+            ticket.status = "closed"
+            ticket.notes.append(reason)
+        return ticket
+
 
 class TeamsError(Exception):
     pass

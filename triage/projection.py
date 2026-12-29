@@ -47,8 +47,14 @@ def project(events: Iterable[Event]) -> dict[str, Any]:
                 svc["status"] = _STATUS_BY_ACTION[p["action"]]
             case "saga.started":
                 sagas[p["saga_id"]] = {"status": "running", "trail": []}
-            case "saga.completed" | "saga.compensated":
+            case "saga.completed" | "saga.compensated" | "saga.resolved":
                 sagas[p["saga_id"]]["status"] = e.type.split(".")[1]
+            case "incident.resolved":
+                svc["status"] = "healthy"
+                if p["incident_key"] in incidents:
+                    incidents[p["incident_key"]]["resolved"] = p["how"]
+            case "ticket.closed":
+                tickets[p["ticket_id"]]["status"] = "closed"
             case "ticket.create" | "notification.send":
                 commands[e.id] = p
             case "ticket.created":

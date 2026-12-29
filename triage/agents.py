@@ -152,6 +152,7 @@ class TriageAgent(Agent):
         self._waited_at: dict[str, int] = {}  # incident_key -> errors_since_deploy when we last chose "wait"
         self._gated: set[str] = set()  # incident keys already told "not enough evidence for the LLM yet"
         self.rolled_back: set[str] = set()  # deploy ids the pipeline already reverted on its own
+        self.awaiting_rollback: dict[str, tuple[str, str]] = {}  # service -> (incident_key, version to roll back to)
 
     def apply(self, event: Event) -> None:
         p = event.payload
@@ -186,8 +187,14 @@ class TriageAgent(Agent):
                 self.decided[p["incident_key"]] = p["action"]
                 if p["context"]["deployment"] is None:
                     self.open_investigations[p["service"]] = event.ts
+            case "rollback.suggested":
+                self.awaiting_rollback[p["service"]] = (p["incident_key"], p["to_version"])
+            case "incident.resolved":
+                self.awaiting_rollback.pop(p["service"], None)
 
     async def decide(self, event: Event) -> list[Event]:
+        if event.type == "deployment.finished":
+            return self._check_recovery(event)
         if event.type in ("deployment.failed", "deployment.rolled_back", "pipeline.failed"):
             return self._on_pipeline_event(event)
         if not self._is_spike_signal(event):
@@ -269,6 +276,18 @@ class TriageAgent(Agent):
                 )
             )
         return outputs
+
+    def _check_recovery(self, event: Event) -> list[Event]:
+        """A deploy of exactly the version we suggested rolling back to resolves the incident."""
+        p = event.payload
+        pending = self.awaiting_rollback.get(p["service"])
+        if not pending or p["version"] != pending[1]:
+            return []
+        key, version = pending
+        return [derive(event, "incident.resolved", self.name, {
+            "incident_key": key, "saga_id": key, "service": p["service"], "version": version,
+            "how": f"{version} was redeployed (rollback). Deploy: {p.get('run_url') or p['deploy_id']}",
+        }, correlation_id=key)]
 
     def _on_pipeline_event(self, event: Event) -> list[Event]:
         """CI/CD failures are unambiguous facts, so fixed rules decide here, not the LLM."""
@@ -396,7 +415,7 @@ class SagaState:
 
 class IncidentSaga(Agent):
     name = "saga-orchestrator"
-    subscriptions = ("rollback.suggested", *DONE, *FAILED, *COMPENSATED)
+    subscriptions = ("rollback.suggested", "incident.resolved", "ticket.closed", *DONE, *FAILED, *COMPENSATED)
 
     def __init__(self, bus: EventBus) -> None:
         super().__init__(bus)
@@ -425,6 +444,8 @@ class IncidentSaga(Agent):
             saga.status = "completed"
         elif event.type == "saga.compensated":
             saga.status = "compensated"
+        elif event.type == "saga.resolved":
+            saga.status = "resolved"
 
     def decide(self, event: Event) -> list[Event]:
         p = event.payload
@@ -438,6 +459,15 @@ class IncidentSaga(Agent):
         saga = self.sagas.get(p.get("saga_id", ""))
         if saga is None:
             return []
+        if event.type == "incident.resolved":
+            if not saga.ticket_id or saga.status == "resolved":
+                return []
+            return [derive(event, "ticket.close", self.name, {
+                "saga_id": saga.saga_id, "service": saga.incident["service"], "ticket_id": saga.ticket_id,
+                "reason": f"Resolved: {p['how']} Production is healthy again.",
+            })]
+        if event.type == "ticket.closed":
+            return [derive(event, "saga.resolved", self.name, {"saga_id": saga.saga_id})]
         if event.type in DONE and saga.status == "running":
             idx = STEPS.index(DONE[event.type])
             if idx + 1 < len(STEPS):
@@ -506,7 +536,7 @@ class IncidentSaga(Agent):
 
 class TicketAgent(Agent):
     name = "ticket-agent"
-    subscriptions = ("ticket.create", "ticket.flag")
+    subscriptions = ("ticket.create", "ticket.flag", "ticket.close")
 
     def __init__(self, bus: EventBus, tickets: FakeTicketSystem) -> None:
         super().__init__(bus)
@@ -520,6 +550,9 @@ class TicketAgent(Agent):
             except TicketSystemError as exc:
                 return [derive(event, "ticket.failed", self.name, {"saga_id": p["saga_id"], "service": p["service"], "error": str(exc)})]
             return [derive(event, "ticket.created", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "url": ticket.url})]
+        if event.type == "ticket.close":
+            ticket = self.tickets.close(p["ticket_id"], p["reason"])
+            return [derive(event, "ticket.closed", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "url": ticket.url, "reason": p["reason"]})]
         ticket = self.tickets.flag(p["ticket_id"], p["reason"])
         return [derive(event, "ticket.flagged", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "reason": p["reason"]})]
 

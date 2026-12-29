@@ -116,7 +116,14 @@ You can also push a real bug, for example break the `GBP` branch in `pricing.py`
 - **Anti-corruption layer:** [triage/github.py](triage/github.py) translates the GitHub payloads into the same domain events used everywhere else (`deployment.started/finished/failed/rolled_back`, `pipeline.failed`). The GitHub delivery id becomes the event id, so webhook redeliveries are idempotent for free.
 - **Production:** [triage/production.py](triage/production.py) sends synthetic orders to the code of the *deployed commit*, loaded with `git show <sha>:app/orders_service/pricing.py`. Real exceptions become `log.error` events.
 - **Issues out:** incidents from real deploys become GitHub Issues with the labels `incident`, `rollback-suggested` and, after a compensation, `needs-human`. Each issue includes the run link, the deployed commit and the exact rollback command. Simulated scenarios keep using the fake ticket system, so demos never spam the repo.
-- **Human in the loop:** the agent only suggests. **Roll back** in the Live tab, or the command in the issue, redeploys the previous commit (`workflow_dispatch` with `sha=`).
+- **Human in the loop:** the agent only suggests. **Roll back** in the Live tab, or the command in the issue, redeploys the previous release (`workflow_dispatch` with `sha=`).
+- **Closed loop:** when the release the agent suggested is deployed again, the triage agent emits `incident.resolved`. The saga then closes the GitHub Issue with a comment linking the rollback run.
+
+A typical live demo takes about 3 minutes:
+
+1. Choose **runtime-bug** and press **Run on GitHub Actions**. The pipeline goes green.
+2. Production starts failing. The agent links the spike to the deploy and opens **GitHub Issue #N**.
+3. Press **Roll back** and watch it redeploy. The agent sees the healthy release and **closes the issue** itself.
 
 ## Architecture
 

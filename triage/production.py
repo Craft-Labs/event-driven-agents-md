@@ -30,10 +30,9 @@ class ProductionSimulator:
         self.repo_dir = repo_dir
         self.service = service
         self.rps = rps
-        self.stable: str | None = None  # commit serving traffic
-        self.canary: str | None = None  # new commit on part of the pods (mixed versions)
+        self.stable: tuple[str, str] | None = None  # (commit, chaos) serving traffic
+        self.canary: tuple[str, str] | None = None  # new release on part of the pods (mixed versions)
         self.canary_share = 0.0
-        self.chaos: dict[str, str] = {}
         self.requests = 0
         self.errors = 0
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
@@ -45,16 +44,17 @@ class ProductionSimulator:
         p = event.payload
         if p.get("service") != self.service or not p.get("sha"):
             return
-        sha = p["sha"]
-        self.chaos[sha] = p.get("chaos", "none")
+        release = (p["sha"], p.get("chaos", "none"))
         match event.type:
             case "deployment.finished":
-                self.stable, self.canary = sha, None
+                self.stable, self.canary = release, None
             case "deployment.failed" if p.get("partial"):
-                self.canary = sha
+                self.canary = release
                 self.canary_share = (p.get("updated") or 3) / (p.get("total") or 10)
             case "deployment.rolled_back":
-                self.stable, self.canary = p.get("previous_sha") or self.stable, None
+                if p.get("previous_sha"):
+                    self.stable = (p["previous_sha"], p.get("previous_chaos", "none"))
+                self.canary = None
 
     # --- load the code of a commit -------------------------------------------
     def _git(self, *args: str) -> str:
@@ -97,11 +97,11 @@ class ProductionSimulator:
         """Handle one synthetic request. Returns an error message, or None if it succeeded."""
         if not self.stable:
             return None  # nothing deployed yet in this session
-        sha = self.canary if self.canary and self._rng.random() < self.canary_share else self.stable
+        sha, chaos = self.canary if self.canary and self._rng.random() < self.canary_share else self.stable
         order = self._order()
         self.requests += 1
         try:
-            if self.chaos.get(sha) == "runtime-bug" and self._rng.random() < 0.35:
+            if chaos == "runtime-bug" and self._rng.random() < 0.35:
                 raise TypeError("'NoneType' object is not subscriptable in apply_discounts (chaos=runtime-bug)")
             self.handler(sha)(order)
             return None
@@ -114,11 +114,12 @@ class ProductionSimulator:
                      {"service": self.service, "message": message})
 
     def snapshot(self) -> dict[str, Any]:
+        label = lambda r: (r[0][:7] if r[1] == "none" else f"{r[0][:7]}+{r[1]}") if r else None  # noqa: E731
         return {
-            "stable": self.stable[:7] if self.stable else None,
-            "canary": self.canary[:7] if self.canary else None,
+            "stable": label(self.stable),
+            "canary": label(self.canary),
             "canary_share": round(self.canary_share, 2),
-            "chaos": self.chaos.get(self.stable or "", "none"),
+            "chaos": self.stable[1] if self.stable else "none",
             "requests": self.requests,
             "errors": self.errors,
         }

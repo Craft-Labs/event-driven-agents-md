@@ -361,11 +361,17 @@ function renderWorld(s) {
       const ticket = s.tickets.find((tk) => tk.saga_id === key);
       if (ticket) {
         const tl = el("div", "inc-ticket");
-        tl.append(ghLink(ticket.url, ticket.id), document.createTextNode(" "), badge(ticket.status, ticket.status === "open" ? "blue" : "orange"));
+        tl.append(ghLink(ticket.url, ticket.id), document.createTextNode(" "),
+          badge(ticket.status, { open: "blue", closed: "green" }[ticket.status] || "orange"));
         card.append(tl);
-        ticket.notes.forEach((n) => card.append(el("div", "inc-note", "\u26A0 " + n)));
+        ticket.notes.forEach((n) => card.append(el("div", "inc-note", (ticket.status === "closed" ? "\u2705 " : "\u26A0 ") + n)));
       }
-      const outcome = { completed: "\u2705 Handled end to end", compensated: "\u26A0 Compensated: humans told what is missing", running: "\u2026 in progress" }[saga.status];
+      const outcome = {
+        completed: "\u2705 Handled end to end",
+        compensated: "\u26A0 Compensated: humans told what is missing",
+        resolved: "\uD83D\uDC9A Resolved: rollback deployed, issue closed",
+        running: "\u2026 in progress",
+      }[saga.status];
       card.append(el("div", "inc-outcome", outcome || saga.status));
     } else {
       card.append(el("div", "inc-outcome", "No automatic action. A human should look into it."));
@@ -466,7 +472,9 @@ function renderLive(s) {
 $("#liveChaos").onchange = () => ($("#liveChaosHint").textContent = CHAOS_HINT[$("#liveChaos").value] || "");
 $("#liveRun").onclick = () => { hideExplain(); activeScenario = null; api("/api/github/dispatch", { chaos: $("#liveChaos").value }); };
 $("#liveRollback").onclick = () => {
-  if (live && live.github && live.github.rollback_to) api("/api/github/dispatch", { chaos: "none", sha: live.github.rollback_to });
+  if (live && live.github && live.github.rollback_to) {
+    api("/api/github/dispatch", { chaos: live.github.rollback_chaos || "none", sha: live.github.rollback_to });
+  }
 };
 
 // ---------------------------------------------------------------- live state

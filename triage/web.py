@@ -133,11 +133,11 @@ class LiveGitHub:
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
-    def rollback_target(self) -> str | None:
-        """Previous commit of the latest deploy: what a human would redeploy to roll back."""
+    def rollback_target(self) -> tuple[str, str] | None:
+        """Previous release (commit, chaos) of the latest deploy: what a human would redeploy to roll back."""
         for deploy in reversed(list(self.adapter.deploys.values())):
             if deploy.get("previous_sha"):
-                return deploy["previous_sha"]
+                return deploy["previous_sha"], deploy.get("previous_chaos", "none")
         return None
 
     def snapshot(self) -> dict[str, Any]:
@@ -146,7 +146,9 @@ class LiveGitHub:
         return {
             "repo": self.repo, "url": base, "actions_url": f"{base}/actions", "issues_url": f"{base}/issues",
             "forwarder": self.forwarder, "webhooks": self.webhooks, "chaos_options": list(CHAOS_OPTIONS),
-            "rollback_to": target, "rollback_to_short": target[:7] if target else None,
+            "rollback_to": target[0] if target else None,
+            "rollback_chaos": target[1] if target else None,
+            "rollback_to_short": GitHubAdapter.label(*target) if target else None,
             "production": self.production.snapshot(),
         }
 
@@ -493,6 +495,12 @@ class Simulator:
                 case "saga.compensated":
                     item = ("\u26A0\uFE0F", "Saga compensated: nothing is left half-done",
                             "Humans are told exactly what is missing.", "warn")
+                case "incident.resolved":
+                    item = ("\U0001F49A", f"{svc} recovered: the suggested rollback is live",
+                            f"{p['how']} The triage agent resolves the incident.", "success")
+                case "ticket.closed":
+                    what = "GitHub Issue" if p["ticket_id"].startswith("#") else "Ticket"
+                    item = ("\U0001F512", f"{what} {p['ticket_id']} closed", p.get("reason", ""), "success")
         elif kind == "wait":
             by = _who(kw.get("by", "rules"))
             item = ("\u23F3", "Triage agent waits for more evidence", kw["rationale"], "wait")
@@ -1157,11 +1165,17 @@ class Handler(BaseHTTPRequestHandler):
         if event_name == "ping":
             return self._json(HTTPStatus.OK, {"ok": True})
         try:
-            events = gh.adapter.translate(event_name, delivery, json.loads(body))
+            payload = json.loads(body)
+            events = gh.adapter.translate(event_name, delivery, payload)
         except (ValueError, KeyError, TypeError) as exc:
             return self._json(HTTPStatus.BAD_REQUEST, {"error": f"unexpected payload: {exc}"})
+        job = payload.get("workflow_job") or {}
+        print(f"[webhook] {event_name} {payload.get('action')} job={job.get('name')!r} "
+              f"workflow={job.get('workflow_name')!r} -> {[e.type for e in events] or 'ignored'}")
         self.sim.call(self.sim.ingest_github(events))
         self._json(HTTPStatus.ACCEPTED, {"events": [e.type for e in events]})
+
+    def _stream(self) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
