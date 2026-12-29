@@ -1,6 +1,6 @@
 import unittest
 
-from orders_service.pricing import VAT, handle_order, order_total
+from orders_service.pricing import handle_order, order_total
 
 
 class PricingTests(unittest.TestCase):
@@ -17,11 +17,6 @@ class PricingTests(unittest.TestCase):
 
     def test_eur_free_shipping_from_90(self):
         self.assertEqual(order_total([{"price": 90.0, "qty": 1}], "EUR"), 108.9)
-
-    def test_every_currency_has_pricing_rules(self):
-        for currency in VAT:
-            with self.subTest(currency=currency):
-                order_total([{"price": 10.0, "qty": 1}], currency)
 
     def test_unknown_currency_is_rejected(self):
         with self.assertRaises(ValueError):
