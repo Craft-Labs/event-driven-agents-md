@@ -11,11 +11,14 @@ already use (deployment.*, alert.fired, log.error).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -240,6 +243,54 @@ def _secret(name: str, namespace: str, data: dict[str, str]) -> str:
                        "type": "Opaque", "stringData": data})
 
 
+PUBLIC_GITHUB_ISSUERS = ("Sectigo", "DigiCert", "USERTrust")
+_CHAIN_PS = r"""
+$tcp = [Net.Sockets.TcpClient]::new('github.com', 443)
+$ssl = [Net.Security.SslStream]::new($tcp.GetStream(), $false, { $true })
+$ssl.AuthenticateAsClient('github.com')
+$leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new($ssl.RemoteCertificate)
+$chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+[void]$chain.Build($leaf)
+$certs = @($chain.ChainElements | ForEach-Object { $_.Certificate })
+if ($certs.Count -lt 2) {
+  # Windows PowerShell 5.1 may only return the leaf: walk the issuers through the OS trust store instead.
+  $store = Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\CA, Cert:\CurrentUser\Root, Cert:\CurrentUser\CA
+  $issuer = $leaf.Issuer
+  $certs = @($leaf)
+  for ($i = 0; $i -lt 6; $i++) {
+    $ca = $store | Where-Object { $_.Subject -eq $issuer } | Select-Object -First 1
+    if (-not $ca) { break }
+    $certs += $ca
+    if ($ca.Issuer -eq $ca.Subject) { break }
+    $issuer = $ca.Issuer
+  }
+}
+$certs | ForEach-Object { $_.Issuer + '|' + [Convert]::ToBase64String($_.RawData) }
+"""
+
+
+def corporate_ca_bundle() -> tuple[str, str] | None:
+    """If a corporate proxy re-signs github.com (TLS inspection), return (issuer, PEM chain) from the OS
+    trust store so Argo CD can reach GitHub. Windows only; returns None when GitHub's real CA is seen."""
+    if os.name != "nt":
+        return None
+    shell = shutil.which("pwsh") or "powershell"
+    try:
+        out = subprocess.run([shell, "-NoProfile", "-Command", _CHAIN_PS], capture_output=True,
+                             text=True, timeout=30, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    elements = [line.split("|", 1) for line in out.splitlines() if "|" in line]
+    if not elements or any(name in elements[0][0] for name in PUBLIC_GITHUB_ISSUERS):
+        return None
+    pems = []
+    for _, b64 in elements[1:]:  # skip the leaf: trust the CAs, not the intercepted certificate
+        body = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+        base64.b64decode(b64)  # validate before shipping it to the cluster
+        pems.append(f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----")
+    return elements[0][0], "\n".join(pems)
+
+
 def up(repo: str, port: int) -> None:
     token = cluster_token()
     agent_host = "host.docker.internal"
@@ -253,6 +304,19 @@ def up(repo: str, port: int) -> None:
     kubectl("apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", ARGOCD_INSTALL, timeout=300)
     kubectl("-n", "argocd", "scale", "deployment", "argocd-dex-server", "--replicas=0")  # no SSO needed locally
     kubectl("wait", "--for=condition=established", "crd/applications.argoproj.io", "--timeout=120s")
+
+    corporate = corporate_ca_bundle()
+    if corporate:
+        issuer, bundle = corporate
+        step(f"TLS inspection detected (github.com issued by '{issuer.split(',')[0]}'): "
+             "trusting that CA in Argo CD for github.com only (local cluster, never in git)")
+        kubectl("apply", "-f", "-", stdin=json.dumps({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "argocd-tls-certs-cm", "namespace": "argocd",
+                         "labels": {"app.kubernetes.io/name": "argocd-tls-certs-cm", "app.kubernetes.io/part-of": "argocd"}},
+            "data": {"github.com": bundle},
+        }))
+        kubectl("-n", "argocd", "rollout", "restart", "deployment", "argocd-repo-server")
 
     step("Storing the webhook token as Kubernetes secrets (never in git)")
     kubectl("apply", "-f", "-", stdin=_secret("triage-token", "monitoring", {"token": token}))
@@ -292,6 +356,8 @@ def status() -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # cp1252 consoles can't print the arrows
     ap = argparse.ArgumentParser(prog="python -m triage.cluster")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_up = sub.add_parser("up", help="install the local GitOps platform")
