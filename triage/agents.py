@@ -157,6 +157,7 @@ class TriageAgent(Agent):
         self.open_incidents: dict[str, dict[str, Any]] = {}
         # service -> last resolved incident, still verified: {key, deploy_id, version, at, reopened}
         self.recoveries: dict[str, dict[str, Any]] = {}
+        self.bad_versions: set[str] = set()  # releases that caused an incident: never a rollback target
 
     def apply(self, event: Event) -> None:
         p = event.payload
@@ -186,6 +187,7 @@ class TriageAgent(Agent):
                 if p["context"]["deployment"] is None:
                     self.open_investigations[p["service"]] = event.ts
             case "rollback.suggested":
+                self.bad_versions.add(p["from_version"])
                 self.open_incidents[p["service"]] = {"key": p["incident_key"], "bad": p["from_version"],
                                                      "target": p["to_version"], "fix": None}
             case "incident.resolved":
@@ -253,9 +255,10 @@ class TriageAgent(Agent):
             self._waited_at[key] = context["errors_since_deploy"]
             self.bus.tracer("wait", agent=self.name, event=event, rationale=decision.rationale, by=decision.by)
             return []
-        if decision.action == "rollback" and deploy and deploy.previous_version == "unknown":
+        if decision.action == "rollback" and deploy and deploy.previous_version in self.bad_versions | {"unknown"}:
             decision = replace(decision, action="investigate",
-                               rationale=decision.rationale + " No previous release is known, so there is nothing to roll back to: fix forward.")
+                               rationale=decision.rationale + f" The previous release ({deploy.previous_version}) is not known to be "
+                               "healthy, so there is nothing safe to roll back to: fix forward.")
         outputs = [
             derive(
                 event,
@@ -360,7 +363,15 @@ class TriageAgent(Agent):
         key = f"{p['service']}:{p['deploy_id']}"
         if key in self.decided:
             return []
-        if p.get("partial") and p.get("previous_version", "unknown") != "unknown":
+        inc = self.open_incidents.get(p["service"])
+        if inc and p["version"] == inc["target"]:
+            self.bus.tracer("note", agent=self.name, event=event,
+                            title=f"Triage agent keeps waiting for the recovery to {p['version']}",
+                            detail=f"The rollback is not healthy yet ({p.get('error')}). It stays part of the open incident: "
+                                   "the agent never suggests rolling back a recovery.")
+            return []
+        safe_previous = p.get("previous_version", "unknown") not in self.bad_versions | {"unknown"}
+        if p.get("partial") and safe_previous:
             action, confidence = "rollback", 0.95
             rationale = (f"GitHub Actions deploy failed mid-rollout at {where}: {p.get('error')}. "
                          f"Production now runs mixed versions ({p.get('updated', '?')}/{p.get('total', '?')} instances on "
@@ -368,7 +379,7 @@ class TriageAgent(Agent):
         elif p.get("partial"):
             action, confidence = "investigate", 0.8
             rationale = (f"Deploy of {p['version']} failed mid-rollout at {where}: {p.get('error')}. "
-                         "There is no previous release to roll back to: fix forward.")
+                         f"The previous release ({p.get('previous_version', 'unknown')}) is not known to be healthy: fix forward.")
         else:
             action, confidence = "investigate", 0.9
             rationale = (f"GitHub Actions deploy failed before traffic switched, at {where}: {p.get('error')}. "

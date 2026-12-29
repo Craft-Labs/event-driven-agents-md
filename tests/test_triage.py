@@ -262,6 +262,32 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([t.status for t in system.externals.tickets.tickets.values()], ["needs-human"])
         self.assertEqual(list(view["incidents"]), ["pay:d1"])
 
+    def test_slow_recovery_is_part_of_the_open_incident(self):
+        # What happened live: bad release degraded -> rollback suggested -> the rollback is slow to become healthy.
+        bad = {"service": "pay", "deploy_id": "d2", "version": "v2", "previous_version": "v1", "deployer": "argocd"}
+        rb = {"service": "pay", "deploy_id": "d3", "version": "v1", "previous_version": "v2", "deployer": "argocd"}
+        system = self._run([
+            Event("d2-start", "deployment.started", at("10:00:00"), "argocd", bad),
+            Event("d2-fail", "deployment.failed", at("10:01:00"), "argocd", {**bad, "partial": True, "error": "ErrImagePull"}),
+            Event("d3-start", "deployment.started", at("10:02:00"), "argocd", rb),
+            Event("d3-fail", "deployment.failed", at("10:03:00"), "argocd", {**rb, "partial": True, "error": "progress deadline"}),
+            Event("d3-done", "deployment.finished", at("10:04:00"), "argocd", rb),
+        ])
+        view = project(system.store.events())
+        self.assertEqual(list(view["incidents"]), ["pay:d2"], "a slow rollback must not open a second incident")
+        self.assertIn("resolved", view["incidents"]["pay:d2"])
+
+    def test_never_suggest_rolling_back_to_a_release_that_caused_an_incident(self):
+        system = self._run([
+            *self._release("d1", "v2", "v1", "10:00:00", "10:00:30"),
+            *self._errors("10:00:40", 6),
+            *self._release("d2", "v1", "v2", "10:03:00", "10:03:30"),
+            *self._release("d3", "v3", "v2", "10:20:00", "10:20:30"),  # previous_version reported as the bad v2
+            *self._errors_from("v3", "10:20:40", 6),
+        ])
+        view = project(system.store.events())
+        self.assertEqual(view["incidents"]["pay:d3"]["action"], "investigate")
+
     @staticmethod
     async def _replay_more(system, events):
         system.start()
