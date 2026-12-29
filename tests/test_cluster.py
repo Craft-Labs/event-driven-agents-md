@@ -36,13 +36,23 @@ class FakeClusterAdapter(ClusterAdapter):
 
 
 class ClusterAdapterTests(unittest.TestCase):
-    REV1, REV2 = "1" * 40, "2" * 40
+    REV1, REV2, REV4 = "1" * 40, "2" * 40, "4" * 40
 
     def adapter(self):
         return FakeClusterAdapter({
-            self.REV1: {"label": "aaaaaaa", "sha": "a" * 40, "chaos": "none", "run_url": ""},
-            self.REV2: {"label": "aaaaaaa+crashloop", "sha": "a" * 40, "chaos": "crashloop", "run_url": "https://github.com/r"},
+            self.REV1: {"label": "aaaaaaa", "sha": "a" * 40, "chaos": "none", "run_url": "", "commit": self.REV1},
+            self.REV2: {"label": "aaaaaaa+crashloop", "sha": "a" * 40, "chaos": "crashloop", "run_url": "https://github.com/r",
+                        "commit": self.REV2},
+            self.REV4: {"label": "aaaaaaa", "sha": "a" * 40, "chaos": "none", "run_url": "", "commit": self.REV4},
         })
+
+    def test_redeploying_an_old_release_is_a_new_deploy(self):
+        a = self.adapter()
+        [first] = a.from_argocd({"event": "deployed", "revision": self.REV1})
+        a.from_argocd({"event": "deployed", "revision": self.REV2})
+        [rollback] = a.from_argocd({"event": "deployed", "revision": self.REV4})
+        self.assertNotEqual(first.id, rollback.id)
+        self.assertEqual((rollback.payload["version"], rollback.payload["previous_version"]), ("aaaaaaa", "aaaaaaa+crashloop"))
 
     def test_argo_lifecycle_and_degraded_rollout(self):
         a = self.adapter()

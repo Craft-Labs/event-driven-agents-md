@@ -105,6 +105,8 @@ class ClusterAdapter:
             self._git("fetch", "--quiet", "origin")
             text = self._git("show", f"{revision}:{MANIFEST}")
         info = parse_release(text)
+        # The commit that last wrote the manifest: one per release, even when an old release is redeployed.
+        info["commit"] = self._git("log", "-1", "--format=%H", revision, "--", MANIFEST).strip() or revision
         with self._lock:
             self._releases[revision] = info
         return info
@@ -144,10 +146,12 @@ class ClusterAdapter:
         info = self.release_at(revision)
         if not info["sha"]:
             return []  # bootstrap manifest: nothing has been released yet
-        # A deploy is a *release*, not a git commit: unrelated commits to main also make Argo CD sync.
-        if kind in ("sync-running", "deployed") and self.deployed and self.deployed["label"] == info["label"]:
+        # A deploy is a *release commit*, not any git commit: unrelated commits to main also make Argo CD sync,
+        # while redeploying an older release (a rollback) writes a new release commit.
+        commit = info.get("commit", revision)
+        if kind in ("sync-running", "deployed") and self.deployed and self.deployed.get("commit", "") == commit:
             return []
-        release_key = re.sub(r"[^a-z0-9]+", "-", info["label"].lower())
+        release_key = re.sub(r"[^a-z0-9]+", "-", info["label"].lower()) + f"-{commit[:7]}"
         deploy_id = f"argo-{release_key}"
         known = self.deploys.get(deploy_id)
         previous = known["previous"] if known else self._previous_release(revision, info)
@@ -165,7 +169,7 @@ class ClusterAdapter:
             "workflow": RELEASE_WORKFLOW, "run_url": info["run_url"], "deployer": "argocd",
         }
         now = datetime.now(timezone.utc)
-        eid = f"argo-{kind}-{release_key}"  # Argo re-sends on every repo commit: same release, stored once
+        eid = f"argo-{kind}-{release_key}"  # Argo may re-send: same release commit, stored once
         if kind == "sync-running":
             return [Event(eid, "deployment.started", now, "argocd", common)]
         if kind == "deployed":
