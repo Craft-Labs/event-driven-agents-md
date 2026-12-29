@@ -342,6 +342,30 @@ def up(repo: str, port: int) -> None:
           "  kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)")
 
 
+def registry_login(username: str) -> None:
+    """Let the cluster pull private GHCR images with a read-only token typed at a hidden prompt.
+    The token only lives in a Kubernetes Secret in the app namespace: never in git or on disk."""
+    import getpass
+
+    print("Create a classic token with ONLY the 'read:packages' scope (and an expiry):\n"
+          "  https://github.com/settings/tokens/new?scopes=read:packages&description=triage-ghcr-pull")
+    token = getpass.getpass(f"Paste the token for {username} (input hidden): ").strip()
+    if not re.fullmatch(r"gh[pousr]_[A-Za-z0-9]{20,}", token):
+        raise RuntimeError("that does not look like a GitHub token")
+    auth = base64.b64encode(f"{username}:{token}".encode()).decode()
+    docker_config = json.dumps({"auths": {"ghcr.io": {"username": username, "auth": auth}}})
+    kubectl("create", "namespace", APP_NS, check=False)
+    kubectl("apply", "-f", "-", stdin=json.dumps({
+        "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+        "metadata": {"name": "ghcr-pull", "namespace": APP_NS},
+        "data": {".dockerconfigjson": base64.b64encode(docker_config.encode()).decode()},
+    }))
+    # The default service account is not part of the GitOps manifests, so Argo CD leaves this patch alone.
+    kubectl("-n", APP_NS, "patch", "serviceaccount", "default", "-p", json.dumps({"imagePullSecrets": [{"name": "ghcr-pull"}]}))
+    kubectl("-n", APP_NS, "delete", "pods", "--all", "--wait=false", check=False)  # new pods pick up the secret
+    print(f"\u2713 Pull secret stored in namespace '{APP_NS}'. Pods are being recreated.")
+
+
 def down() -> None:
     kubectl("delete", "application", "-n", "argocd", SERVICE, "--ignore-not-found", check=False)
     for ns in (APP_NS, "monitoring", "argocd"):
@@ -365,12 +389,16 @@ def main(argv: list[str] | None = None) -> None:
     p_up.add_argument("--port", type=int, default=8765, help="port the agents (triage.web) listen on")
     sub.add_parser("down", help="remove everything `up` created")
     sub.add_parser("status", help="Argo CD + pods summary")
+    p_login = sub.add_parser("registry-login", help="let the cluster pull private GHCR images (read-only token)")
+    p_login.add_argument("--user", default="martindiego92", help="GitHub username that owns the token")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "up":
             up(args.repo, args.port)
         elif args.cmd == "down":
             down()
+        elif args.cmd == "registry-login":
+            registry_login(args.user)
         else:
             status()
     except (RuntimeError, subprocess.SubprocessError) as exc:
