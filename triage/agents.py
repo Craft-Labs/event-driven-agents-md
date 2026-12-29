@@ -607,17 +607,30 @@ class TicketAgent(Agent):
     name = "ticket-agent"
     subscriptions = ("ticket.create", "ticket.flag", "ticket.close", "ticket.reopen")
 
-    def __init__(self, bus: EventBus, tickets: FakeTicketSystem) -> None:
+    def __init__(self, bus: EventBus, tickets: FakeTicketSystem, max_attempts: int = 3, retry_delay: float = 1.0) -> None:
         super().__init__(bus)
         self.tickets = tickets
+        self.max_attempts = max_attempts
+        self.retry_delay = retry_delay
 
-    def decide(self, event: Event) -> list[Event]:
+    async def _create(self, p: dict[str, Any]) -> tuple[Any, str]:
+        """Safe to retry: the idempotency key makes a second create return the first ticket."""
+        error = ""
+        for attempt in range(self.max_attempts):
+            if attempt:
+                await asyncio.sleep(self.retry_delay * attempt)
+            try:
+                return await asyncio.to_thread(self.tickets.create, p["idempotency_key"], p["title"], p["body"], p.get("meta")), ""
+            except TicketSystemError as exc:
+                error = str(exc)
+        return None, f"{error} (after {self.max_attempts} attempts)"
+
+    async def decide(self, event: Event) -> list[Event]:
         p = event.payload
         if event.type == "ticket.create":
-            try:
-                ticket = self.tickets.create(p["idempotency_key"], p["title"], p["body"], p.get("meta"))
-            except TicketSystemError as exc:
-                return [derive(event, "ticket.failed", self.name, {"saga_id": p["saga_id"], "service": p["service"], "error": str(exc)})]
+            ticket, error = await self._create(p)
+            if ticket is None:
+                return [derive(event, "ticket.failed", self.name, {"saga_id": p["saga_id"], "service": p["service"], "error": error})]
             return [derive(event, "ticket.created", self.name, {"saga_id": p["saga_id"], "service": p["service"], "ticket_id": ticket.id, "url": ticket.url})]
         if event.type == "ticket.close":
             ticket = self.tickets.close(p["ticket_id"], p["reason"])
